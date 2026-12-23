@@ -5,8 +5,9 @@ use crate::printer::{
     list_printers, pick_default_printer_index, print_pages, PrintJobRequest, PrinterDevice,
 };
 use crate::processing::{
-    apply_edits, apply_geometry, auto_crop_document, make_preview_proxy, CropRect, EditParams,
-    PerspectiveQuad, Point2,
+    apply_edits, apply_geometry, auto_crop_document, compose_two_sided_page, make_preview_proxy,
+    AadhaarOrientation, CropRect, EditParams, IdCardSize, PerspectiveQuad, Point2,
+    TwoSideComposeOptions, TwoSidePreset,
 };
 use crate::scanner::{
     list_scanners, pick_default_scanner_index, scan_flatbed, ScanRequest, ScanResult, ScannerDevice,
@@ -44,15 +45,24 @@ enum AdjustTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailView {
     Workspace,
+    Presets,
     Recent,
     Settings,
     Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetKind {
+    IdCardTwoSide,
+    BigAadhaarColumns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanTarget {
     ReplaceDocument,
     AppendPage,
+    PresetSlot1,
+    PresetSlot2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +96,14 @@ struct RecentScanEntry {
     dpi: u32,
     image: Arc<DynamicImage>,
     thumbnail: egui::TextureHandle,
+}
+
+struct PresetSlot {
+    image: Arc<DynamicImage>,
+    dpi: u32,
+    rotation_steps: u8,
+    thumbnail: Option<egui::TextureHandle>,
+    source_label: String,
 }
 
 enum WorkerEvent {
@@ -129,6 +147,7 @@ enum WorkerEvent {
         version: String,
         result: Result<(), AppError>,
     },
+    PresetComposed(DynamicImage),
 }
 
 struct EditJob {
@@ -191,6 +210,16 @@ pub struct AnyPrintApp {
     status_message: String,
     error_banner: Option<String>,
     update_state: UpdateState,
+
+    preset_kind: PresetKind,
+    preset_side1: Option<PresetSlot>,
+    preset_side2: Option<PresetSlot>,
+    preset_auto_crop: bool,
+    preset_enhance: bool,
+    preset_id_size: IdCardSize,
+    preset_auto_landscape: bool,
+    preset_aadhaar_orient: AadhaarOrientation,
+    composing_preset: bool,
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
@@ -299,6 +328,15 @@ impl AnyPrintApp {
             status_message: "Detecting scanner and printer...".to_owned(),
             error_banner: None,
             update_state: UpdateState::Idle,
+            preset_kind: PresetKind::IdCardTwoSide,
+            preset_side1: None,
+            preset_side2: None,
+            preset_auto_crop: true,
+            preset_enhance: true,
+            preset_id_size: IdCardSize::Standard,
+            preset_auto_landscape: true,
+            preset_aadhaar_orient: AadhaarOrientation::Auto,
+            composing_preset: false,
             event_tx,
             event_rx,
             edit_tx,
@@ -345,7 +383,129 @@ impl AnyPrintApp {
     }
 
     fn is_hardware_busy(&self) -> bool {
-        self.detecting_devices || self.scanning || self.printing || self.saving || self.importing
+        self.detecting_devices
+            || self.scanning
+            || self.printing
+            || self.saving
+            || self.importing
+            || self.composing_preset
+    }
+
+    fn make_preset_slot(
+        ctx: &egui::Context,
+        slot_id: &str,
+        image: Arc<DynamicImage>,
+        dpi: u32,
+        rotation_steps: u8,
+        source_label: String,
+    ) -> PresetSlot {
+        let proxy = make_preview_proxy(&image, 260);
+        let oriented = apply_geometry(
+            &proxy,
+            &EditParams {
+                rotation_steps,
+                ..Default::default()
+            },
+        )
+        .to_rgba8();
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [oriented.width() as usize, oriented.height() as usize],
+            oriented.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            format!("preset_slot_{slot_id}_{rotation_steps}"),
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+        PresetSlot {
+            image,
+            dpi,
+            rotation_steps: rotation_steps % 4,
+            thumbnail: Some(tex),
+            source_label,
+        }
+    }
+
+    fn sync_presets_from_workspace_if_empty(&mut self, ctx: &egui::Context, force: bool) {
+        if (force || self.preset_side1.is_none()) && !self.pages.is_empty() {
+            let p1 = &self.pages[0];
+            self.preset_side1 = Some(Self::make_preset_slot(
+                ctx,
+                "1",
+                Arc::clone(&p1.original_image),
+                p1.dpi,
+                p1.edit_params.rotation_steps,
+                format!("Workspace Page 1 ({} DPI)", p1.dpi),
+            ));
+        }
+        if (force || self.preset_side2.is_none()) && self.pages.len() >= 2 {
+            let p2 = &self.pages[1];
+            self.preset_side2 = Some(Self::make_preset_slot(
+                ctx,
+                "2",
+                Arc::clone(&p2.original_image),
+                p2.dpi,
+                p2.edit_params.rotation_steps,
+                format!("Workspace Page 2 ({} DPI)", p2.dpi),
+            ));
+        }
+    }
+
+    fn open_preset_file_dialog(&mut self, ctx: egui::Context, target: ScanTarget) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Side Image or PDF")
+            .add_filter(
+                "PDF & Images",
+                &["pdf", "png", "jpg", "jpeg", "bmp", "tif", "tiff"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        self.start_import(ctx, vec![path], target);
+    }
+
+    fn start_preset_compose(&mut self, ctx: egui::Context) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        let Some(s1) = &self.preset_side1 else {
+            return;
+        };
+        let side1 = Arc::clone(&s1.image);
+        let rot1 = s1.rotation_steps;
+        let side2 = self.preset_side2.as_ref().map(|s| Arc::clone(&s.image));
+        let rot2 = self.preset_side2.as_ref().map_or(0, |s| s.rotation_steps);
+
+        let preset = match self.preset_kind {
+            PresetKind::IdCardTwoSide => TwoSidePreset::IdCardTopMiddle {
+                size: self.preset_id_size,
+                auto_landscape: self.preset_auto_landscape,
+            },
+            PresetKind::BigAadhaarColumns => TwoSidePreset::AadhaarColumns {
+                orientation: self.preset_aadhaar_orient,
+            },
+        };
+        let opts = TwoSideComposeOptions {
+            preset,
+            auto_crop: self.preset_auto_crop,
+            enhance: self.preset_enhance,
+            side1_rotation_steps: rot1,
+            side2_rotation_steps: rot2,
+        };
+
+        self.composing_preset = true;
+        self.status_message = "Auto-cropping and combining sides onto A4...".to_owned();
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let composed = compose_two_sided_page(&side1, side2.as_deref(), opts);
+            let _ = tx.send(WorkerEvent::PresetComposed(composed));
+            ctx.request_repaint();
+        });
     }
 
     fn active_page(&self) -> Option<&ScannedPage> {
@@ -378,7 +538,9 @@ impl AnyPrintApp {
             return;
         };
 
-        self.active_view = RailView::Workspace;
+        if matches!(target, ScanTarget::ReplaceDocument | ScanTarget::AppendPage) {
+            self.active_view = RailView::Workspace;
+        }
         self.scanning = true;
         self.scan_progress = 0.03;
         self.scan_stage_text = "Connecting to scanner...".to_owned();
@@ -445,7 +607,9 @@ impl AnyPrintApp {
         if self.is_hardware_busy() || paths.is_empty() {
             return;
         }
-        self.active_view = RailView::Workspace;
+        if matches!(target, ScanTarget::ReplaceDocument | ScanTarget::AppendPage) {
+            self.active_view = RailView::Workspace;
+        }
         self.importing = true;
         self.import_progress = 0.03;
         self.import_stage_text = "Reading file...".to_owned();
@@ -844,30 +1008,65 @@ impl AnyPrintApp {
                                 self.recent_scans.pop();
                             }
 
-                            let new_page = self.build_scanned_page(orig_arc, dpi);
                             match target {
                                 ScanTarget::ReplaceDocument => {
+                                    let new_page = self.build_scanned_page(orig_arc, dpi);
                                     self.pages.clear();
                                     self.pages.push(new_page);
                                     self.current_page = 0;
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                    self.crop_mode = false;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
+                                    self.status_message = format!(
+                                        "Scanned Page {} ({w} × {h} px at {dpi} DPI)",
+                                        self.current_page + 1
+                                    );
+                                    self.queue_preview_update(self.current_page);
                                 }
                                 ScanTarget::AppendPage => {
+                                    let new_page = self.build_scanned_page(orig_arc, dpi);
                                     self.pages.push(new_page);
                                     self.current_page = self.pages.len() - 1;
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                    self.crop_mode = false;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
+                                    self.status_message = format!(
+                                        "Scanned Page {} ({w} × {h} px at {dpi} DPI)",
+                                        self.current_page + 1
+                                    );
+                                    self.queue_preview_update(self.current_page);
+                                }
+                                ScanTarget::PresetSlot1 => {
+                                    self.preset_side1 = Some(Self::make_preset_slot(
+                                        ctx,
+                                        "1",
+                                        orig_arc,
+                                        dpi,
+                                        0,
+                                        format!("Scanned Front ({w} × {h} px)"),
+                                    ));
+                                    self.status_message =
+                                        "Side 1 scanned. Now scan Side 2 or click Create Combined Page."
+                                            .to_owned();
+                                }
+                                ScanTarget::PresetSlot2 => {
+                                    self.preset_side2 = Some(Self::make_preset_slot(
+                                        ctx,
+                                        "2",
+                                        orig_arc,
+                                        dpi,
+                                        0,
+                                        format!("Scanned Back ({w} × {h} px)"),
+                                    ));
+                                    self.status_message =
+                                        "Side 2 scanned. Click Create Combined A4 Page.".to_owned();
                                 }
                             }
-
-                            self.zoom_factor = None;
-                            self.pan_offset = egui::Vec2::ZERO;
-                            self.crop_mode = false;
-                            self.quad_crop_mode = false;
-                            self.quad_drag_corner = None;
                             self.error_banner = None;
-                            self.status_message = format!(
-                                "Scanned Page {} ({w} × {h} px at {dpi} DPI)",
-                                self.current_page + 1
-                            );
-                            self.queue_preview_update(self.current_page);
                         }
                         Err(e) => {
                             self.error_banner = Some(e.to_string());
@@ -927,37 +1126,89 @@ impl AnyPrintApp {
                     match result {
                         Ok(imported_pages) if !imported_pages.is_empty() => {
                             let count = imported_pages.len();
-                            if target == ScanTarget::ReplaceDocument {
-                                self.pages.clear();
-                            }
-                            let first_new_idx = self.pages.len();
+                            match target {
+                                ScanTarget::PresetSlot1 => {
+                                    let mut iter = imported_pages.into_iter();
+                                    if let Some(first) = iter.next() {
+                                        let arc1 = Arc::new(first.image);
+                                        self.preset_side1 = Some(Self::make_preset_slot(
+                                            ctx,
+                                            "1",
+                                            arc1,
+                                            first.dpi,
+                                            0,
+                                            format!("Loaded Page 1 ({} DPI)", first.dpi),
+                                        ));
+                                    }
+                                    if self.preset_side2.is_none() {
+                                        if let Some(second) = iter.next() {
+                                            let arc2 = Arc::new(second.image);
+                                            self.preset_side2 = Some(Self::make_preset_slot(
+                                                ctx,
+                                                "2",
+                                                arc2,
+                                                second.dpi,
+                                                0,
+                                                format!("Loaded Page 2 ({} DPI)", second.dpi),
+                                            ));
+                                        }
+                                    }
+                                    self.error_banner = None;
+                                    self.status_message =
+                                        "Loaded file into Preset Side 1.".to_owned();
+                                }
+                                ScanTarget::PresetSlot2 => {
+                                    if let Some(first) = imported_pages.into_iter().next() {
+                                        let arc2 = Arc::new(first.image);
+                                        self.preset_side2 = Some(Self::make_preset_slot(
+                                            ctx,
+                                            "2",
+                                            arc2,
+                                            first.dpi,
+                                            0,
+                                            format!("Loaded Side 2 ({} DPI)", first.dpi),
+                                        ));
+                                    }
+                                    self.error_banner = None;
+                                    self.status_message =
+                                        "Loaded file into Preset Side 2.".to_owned();
+                                }
+                                ScanTarget::ReplaceDocument | ScanTarget::AppendPage => {
+                                    if target == ScanTarget::ReplaceDocument {
+                                        self.pages.clear();
+                                    }
+                                    let first_new_idx = self.pages.len();
 
-                            for imported in imported_pages {
-                                let orig_arc = Arc::new(imported.image);
-                                let proxy =
-                                    Arc::new(make_preview_proxy(&orig_arc, PREVIEW_MAX_EDGE));
-                                self.pages.push(ScannedPage {
-                                    original_image: orig_arc,
-                                    preview_proxy: proxy,
-                                    dpi: imported.dpi,
-                                    edit_params: EditParams::default(),
-                                    edit_generation: 0,
-                                    preview_texture: None,
-                                    compare_texture: None,
-                                });
-                            }
+                                    for imported in imported_pages {
+                                        let orig_arc = Arc::new(imported.image);
+                                        let proxy = Arc::new(make_preview_proxy(
+                                            &orig_arc,
+                                            PREVIEW_MAX_EDGE,
+                                        ));
+                                        self.pages.push(ScannedPage {
+                                            original_image: orig_arc,
+                                            preview_proxy: proxy,
+                                            dpi: imported.dpi,
+                                            edit_params: EditParams::default(),
+                                            edit_generation: 0,
+                                            preview_texture: None,
+                                            compare_texture: None,
+                                        });
+                                    }
 
-                            self.current_page = first_new_idx;
-                            self.zoom_factor = None;
-                            self.pan_offset = egui::Vec2::ZERO;
-                            self.crop_mode = false;
-                            self.quad_crop_mode = false;
-                            self.quad_drag_corner = None;
-                            self.error_banner = None;
-                            self.status_message = format!("Loaded {count} page(s).");
+                                    self.current_page = first_new_idx;
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                    self.crop_mode = false;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
+                                    self.error_banner = None;
+                                    self.status_message = format!("Loaded {count} page(s).");
 
-                            for idx in first_new_idx..self.pages.len() {
-                                self.queue_preview_update(idx);
+                                    for idx in first_new_idx..self.pages.len() {
+                                        self.queue_preview_update(idx);
+                                    }
+                                }
                             }
                         }
                         Ok(_) => {
@@ -1042,6 +1293,32 @@ impl AnyPrintApp {
                         self.status_message = "Update download failed.".to_owned();
                     }
                 },
+                WorkerEvent::PresetComposed(composed) => {
+                    self.composing_preset = false;
+                    let orig_arc = Arc::new(composed);
+                    let proxy = Arc::new(make_preview_proxy(&orig_arc, PREVIEW_MAX_EDGE));
+                    self.pages.clear();
+                    self.pages.push(ScannedPage {
+                        original_image: orig_arc,
+                        preview_proxy: proxy,
+                        dpi: 300,
+                        edit_params: EditParams::default(),
+                        edit_generation: 0,
+                        preview_texture: None,
+                        compare_texture: None,
+                    });
+                    self.current_page = 0;
+                    self.zoom_factor = None;
+                    self.pan_offset = egui::Vec2::ZERO;
+                    self.crop_mode = false;
+                    self.quad_crop_mode = false;
+                    self.quad_drag_corner = None;
+                    self.error_banner = None;
+                    self.active_view = RailView::Workspace;
+                    self.queue_preview_update(0);
+                    self.status_message =
+                        "Combined 2-side A4 page created — ready to Print or Save.".to_owned();
+                }
             }
         }
     }
@@ -1151,6 +1428,27 @@ impl AnyPrintApp {
         ui.painter().galley(text_pos, galley, actual_fg);
 
         enabled && resp.clicked()
+    }
+
+    fn paint_presets_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.7_f32, fg);
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c, egui::vec2(17.0, 13.0)),
+            2.5,
+            s,
+            egui::StrokeKind::Middle,
+        );
+        // Photo square on left of ID card
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c + egui::vec2(-3.8, 0.0), egui::vec2(4.5, 5.5)),
+            1.0,
+            egui::Stroke::new(1.4_f32, fg),
+            egui::StrokeKind::Middle,
+        );
+        // Text lines on right of ID card
+        painter.line_segment([c + egui::vec2(0.5, -2.0), c + egui::vec2(5.5, -2.0)], s);
+        painter.line_segment([c + egui::vec2(0.5, 1.8), c + egui::vec2(5.5, 1.8)], s);
     }
 
     fn paint_scan_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
@@ -1539,6 +1837,7 @@ impl AnyPrintApp {
 
                     let items = [
                         (RailView::Workspace, "AnyPrint"),
+                        (RailView::Presets, "ID & Layout Presets"),
                         (RailView::Recent, "Recent Scans"),
                         (RailView::Settings, "Default Settings"),
                         (RailView::Help, "Help & Tips"),
@@ -1564,6 +1863,7 @@ impl AnyPrintApp {
                         };
                         match view {
                             RailView::Workspace => Self::paint_home_icon(ui.painter(), rect, fg),
+                            RailView::Presets => Self::paint_presets_icon(ui.painter(), rect, fg),
                             RailView::Recent => Self::paint_clock_icon(ui.painter(), rect, fg),
                             RailView::Settings => Self::paint_settings_icon(ui.painter(), rect, fg),
                             RailView::Help => Self::paint_info_icon(ui.painter(), rect, fg),
@@ -1581,6 +1881,9 @@ impl AnyPrintApp {
 
                         if resp.on_hover_text(tooltip).clicked() {
                             self.active_view = view;
+                            if view == RailView::Presets {
+                                self.sync_presets_from_workspace_if_empty(ctx, false);
+                            }
                         }
                         ui.add_space(10.0);
                     }
@@ -1865,7 +2168,8 @@ impl AnyPrintApp {
                         let has_crop = !e.crop.is_full();
                         let has_quad = e.perspective_quad.is_some();
                         let is_bank_preset = e.enhance_document && e.rotation_steps == 1;
-                        let is_normal_preset = e.enhance_document && e.rotation_steps == 0;
+                        let is_normal_preset =
+                            !e.enhance_document && e.contrast.abs() > 0.01 && e.rotation_steps == 0;
                         let any_edit =
                             has_tone_or_enhance || has_crop || has_quad || e.rotation_steps != 0;
                         (
@@ -3836,6 +4140,470 @@ impl AnyPrintApp {
             });
     }
 
+    fn draw_presets_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("ID & Document Presets")
+                        .strong()
+                        .size(20.0)
+                        .color(TEXT_DARK),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Scan or load two sides, auto-crop them cleanly, and combine onto a single A4 page.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Back to Workspace")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(16.0)
+                        .min_size(egui::vec2(140.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.active_view = RailView::Workspace;
+                }
+                if !self.pages.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new("Use Workspace Pages")
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(145.0, 32.0)),
+                        )
+                        .clicked()
+                {
+                    self.sync_presets_from_workspace_if_empty(ctx, true);
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        let is_busy = self.is_hardware_busy();
+        let can_scan = !is_busy && self.selected_scanner.is_some();
+        let mut scan_slot: Option<ScanTarget> = None;
+        let mut open_slot: Option<ScanTarget> = None;
+        let mut rotate_slot: Option<u8> = None;
+        let mut clear_slot: Option<u8> = None;
+        let mut do_compose = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let max_w = 840.0_f32.min(ui.available_width());
+            ui.set_max_width(max_w);
+
+            // Step 1: Preset selector cards
+            let half_w = (max_w - 12.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                for (kind, title, desc, is_cols) in [
+                    (
+                        PresetKind::IdCardTwoSide,
+                        "ID Card — PAN / Voter / DL",
+                        "Auto-crops Front & Back and places them Top & Middle on one A4 page.",
+                        false,
+                    ),
+                    (
+                        PresetKind::BigAadhaarColumns,
+                        "Big Aadhaar — Column-Wise",
+                        "Auto-crops both sides and arranges them side-by-side in 2 neat columns.",
+                        true,
+                    ),
+                ] {
+                    let active = self.preset_kind == kind;
+                    let frame = egui::Frame::new()
+                        .fill(if active { ACCENT_BLUE_TINT } else { BG_CARD })
+                        .stroke(egui::Stroke::new(
+                            if active { 1.6_f32 } else { 1.0_f32 },
+                            if active { ACCENT_BLUE } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(14.0)
+                        .inner_margin(12.0);
+
+                    let resp = frame.show(ui, |ui| {
+                        ui.set_width(half_w - 26.0);
+                        ui.horizontal(|ui| {
+                            // Mini A4 layout schematic
+                            let (diag_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(38.0, 50.0), egui::Sense::hover());
+                            ui.painter().rect_filled(diag_rect, 4.0, BG_CARD);
+                            ui.painter().rect_stroke(
+                                diag_rect,
+                                4.0,
+                                egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            let box_fill = if active {
+                                ACCENT_BLUE
+                            } else {
+                                egui::Color32::from_rgb(148, 163, 184)
+                            };
+                            if is_cols {
+                                let cw = 12.0;
+                                let ch = 36.0;
+                                let r1 = egui::Rect::from_min_size(
+                                    diag_rect.min + egui::vec2(5.0, 7.0),
+                                    egui::vec2(cw, ch),
+                                );
+                                let r2 = egui::Rect::from_min_size(
+                                    diag_rect.min + egui::vec2(21.0, 7.0),
+                                    egui::vec2(cw, ch),
+                                );
+                                ui.painter().rect_filled(r1, 2.0, box_fill);
+                                ui.painter().rect_filled(r2, 2.0, box_fill);
+                            } else {
+                                let cw = 24.0;
+                                let ch = 13.0;
+                                let r1 = egui::Rect::from_min_size(
+                                    diag_rect.min + egui::vec2(7.0, 7.0),
+                                    egui::vec2(cw, ch),
+                                );
+                                let r2 = egui::Rect::from_min_size(
+                                    diag_rect.min + egui::vec2(7.0, 24.0),
+                                    egui::vec2(cw, ch),
+                                );
+                                ui.painter().rect_filled(r1, 2.0, box_fill);
+                                ui.painter().rect_filled(r2, 2.0, box_fill);
+                            }
+
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .strong()
+                                            .size(14.0)
+                                            .color(if active { ACCENT_BLUE } else { TEXT_DARK }),
+                                    );
+                                    if active {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    ACCENT_BLUE,
+                                                    egui::RichText::new("Selected")
+                                                        .size(11.0)
+                                                        .strong(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(egui::RichText::new(desc).size(12.0).color(TEXT_MUTED));
+                            });
+                        });
+                    });
+
+                    if resp.response.interact(egui::Sense::click()).clicked() {
+                        self.preset_kind = kind;
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Step 2: Side 1 & Side 2 cards
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                for slot_num in [1u8, 2u8] {
+                    let (title, target) = match (self.preset_kind, slot_num) {
+                        (PresetKind::IdCardTwoSide, 1) => {
+                            ("Side 1 — Front (Top)", ScanTarget::PresetSlot1)
+                        }
+                        (PresetKind::IdCardTwoSide, _) => {
+                            ("Side 2 — Back (Middle)", ScanTarget::PresetSlot2)
+                        }
+                        (PresetKind::BigAadhaarColumns, 1) => {
+                            ("Side 1 — Left Column", ScanTarget::PresetSlot1)
+                        }
+                        (PresetKind::BigAadhaarColumns, _) => {
+                            ("Side 2 — Right Column", ScanTarget::PresetSlot2)
+                        }
+                    };
+
+                    Self::card_frame().show(ui, |ui| {
+                        ui.set_width(half_w - 26.0);
+                        ui.label(
+                            egui::RichText::new(title)
+                                .strong()
+                                .size(14.5)
+                                .color(TEXT_DARK),
+                        );
+                        ui.add_space(6.0);
+
+                        let slot_ref = if slot_num == 1 {
+                            self.preset_side1.as_ref()
+                        } else {
+                            self.preset_side2.as_ref()
+                        };
+
+                        if let Some(slot) = slot_ref {
+                            ui.vertical_centered(|ui| {
+                                if let Some(tex) = &slot.thumbnail {
+                                    let ts = tex.size_vec2();
+                                    let s =
+                                        (180.0 / ts.x.max(1.0)).min(130.0 / ts.y.max(1.0)).min(1.0);
+                                    ui.image((tex.id(), ts * s));
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(&slot.source_label)
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(!is_busy, egui::Button::new("Rotate 90"))
+                                    .clicked()
+                                {
+                                    rotate_slot = Some(slot_num);
+                                }
+                                if ui
+                                    .add_enabled(can_scan, egui::Button::new("Rescan"))
+                                    .clicked()
+                                {
+                                    scan_slot = Some(target);
+                                }
+                                if ui
+                                    .add_enabled(!is_busy, egui::Button::new("Open File..."))
+                                    .clicked()
+                                {
+                                    open_slot = Some(target);
+                                }
+                                if ui
+                                    .add_enabled(!is_busy, egui::Button::new("Clear"))
+                                    .clicked()
+                                {
+                                    clear_slot = Some(slot_num);
+                                }
+                            });
+                        } else {
+                            egui::Frame::new()
+                                .fill(BG_CANVAS)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(10.0)
+                                .inner_margin(14.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_height(110.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Place Side {slot_num} on scanner glass"
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(
+                                                ((ui.available_width() - 210.0) * 0.5).max(0.0),
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    can_scan,
+                                                    egui::Button::new(
+                                                        egui::RichText::new(format!(
+                                                            "Scan Side {slot_num}"
+                                                        ))
+                                                        .color(egui::Color32::WHITE)
+                                                        .strong(),
+                                                    )
+                                                    .fill(ACCENT_BLUE)
+                                                    .corner_radius(14.0)
+                                                    .min_size(egui::vec2(105.0, 30.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                scan_slot = Some(target);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !is_busy,
+                                                    egui::Button::new("Open File...")
+                                                        .corner_radius(14.0)
+                                                        .min_size(egui::vec2(95.0, 30.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_slot = Some(target);
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Step 3: Options & Combine Action
+            Self::card_frame().show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Layout & Crop Options")
+                        .strong()
+                        .size(14.5)
+                        .color(TEXT_DARK),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.preset_auto_crop,
+                        "Auto-crop empty glass around each side",
+                    );
+                    ui.add_space(14.0);
+                    ui.checkbox(
+                        &mut self.preset_enhance,
+                        "Enhance text & colours (sharp photocopy)",
+                    );
+                });
+
+                ui.add_space(8.0);
+                match self.preset_kind {
+                    PresetKind::IdCardTwoSide => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Card Size:").color(TEXT_MUTED));
+                            if Self::pill_toggle(
+                                ui,
+                                self.preset_id_size == IdCardSize::Standard,
+                                "Standard (Top & Middle)",
+                                158.0,
+                            ) {
+                                self.preset_id_size = IdCardSize::Standard;
+                            }
+                            if Self::pill_toggle(
+                                ui,
+                                self.preset_id_size == IdCardSize::Large,
+                                "Large (Extra Clear)",
+                                142.0,
+                            ) {
+                                self.preset_id_size = IdCardSize::Large;
+                            }
+                            ui.add_space(10.0);
+                            ui.checkbox(
+                                &mut self.preset_auto_landscape,
+                                "Auto-rotate vertical cards horizontally",
+                            );
+                        });
+                    }
+                    PresetKind::BigAadhaarColumns => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Column Page:").color(TEXT_MUTED));
+                            for (orient, label) in [
+                                (AadhaarOrientation::Auto, "Auto"),
+                                (AadhaarOrientation::Portrait, "Portrait Columns"),
+                                (AadhaarOrientation::Landscape, "Landscape Columns"),
+                            ] {
+                                if Self::pill_toggle(
+                                    ui,
+                                    self.preset_aadhaar_orient == orient,
+                                    label,
+                                    138.0,
+                                ) {
+                                    self.preset_aadhaar_orient = orient;
+                                }
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let can_compose = self.preset_side1.is_some() && !is_busy;
+                    let btn_label = if self.composing_preset {
+                        "Creating Combined Page..."
+                    } else if self.preset_side2.is_some() {
+                        "Create Combined A4 Page (2 Sides)"
+                    } else {
+                        "Place Side 1 on A4 Page"
+                    };
+                    let compose_btn = egui::Button::new(
+                        egui::RichText::new(btn_label)
+                            .size(14.5)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(18.0)
+                    .min_size(egui::vec2(260.0, 38.0));
+
+                    if self.composing_preset {
+                        ui.spinner();
+                    }
+                    if ui.add_enabled(can_compose, compose_btn).clicked() {
+                        do_compose = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Opens in Workspace ready to review, Print, or Save as PDF.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+        });
+
+        if let Some(slot_num) = rotate_slot {
+            if slot_num == 1 {
+                if let Some(s) = self.preset_side1.take() {
+                    let next_rot = (s.rotation_steps + 1) % 4;
+                    self.preset_side1 = Some(Self::make_preset_slot(
+                        ctx,
+                        "1",
+                        s.image,
+                        s.dpi,
+                        next_rot,
+                        s.source_label,
+                    ));
+                }
+            } else if let Some(s) = self.preset_side2.take() {
+                let next_rot = (s.rotation_steps + 1) % 4;
+                self.preset_side2 = Some(Self::make_preset_slot(
+                    ctx,
+                    "2",
+                    s.image,
+                    s.dpi,
+                    next_rot,
+                    s.source_label,
+                ));
+            }
+        }
+        if let Some(slot_num) = clear_slot {
+            if slot_num == 1 {
+                self.preset_side1 = None;
+            } else {
+                self.preset_side2 = None;
+            }
+        }
+        if let Some(target) = scan_slot {
+            self.start_scan(ctx.clone(), target);
+        }
+        if let Some(target) = open_slot {
+            self.open_preset_file_dialog(ctx.clone(), target);
+        }
+        if do_compose {
+            self.start_preset_compose(ctx.clone());
+        }
+    }
+
     fn draw_secondary_view(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
@@ -3844,6 +4612,9 @@ impl AnyPrintApp {
                     .inner_margin(egui::Margin::symmetric(28, 22)),
             )
             .show(ctx, |ui| match self.active_view {
+                RailView::Presets => {
+                    self.draw_presets_view(ui, ctx);
+                }
                 RailView::Recent => {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -4048,6 +4819,7 @@ impl AnyPrintApp {
                                     self.pages.push(new_page);
                                     self.current_page = self.pages.len() - 1;
                                 }
+                                ScanTarget::PresetSlot1 | ScanTarget::PresetSlot2 => {}
                             }
                             self.active_view = RailView::Workspace;
                             self.queue_preview_update(self.current_page);

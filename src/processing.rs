@@ -1126,6 +1126,222 @@ fn apply_unsharp_mask(rgb: &RgbImage, amount: f32, sigma: f32) -> RgbImage {
     out
 }
 
+/// Physical size option when arranging front & back ID cards (PAN / Voter / DL) on A4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdCardSize {
+    Standard,
+    Large,
+}
+
+/// Page orientation option when arranging long Aadhaar strips column-wise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AadhaarOrientation {
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+/// Multi-side photocopy layout preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoSidePreset {
+    IdCardTopMiddle {
+        size: IdCardSize,
+        auto_landscape: bool,
+    },
+    AadhaarColumns {
+        orientation: AadhaarOrientation,
+    },
+}
+
+/// Options controlling how 1 or 2 scanned sides are cropped, enhanced, and composed onto A4.
+#[derive(Debug, Clone, Copy)]
+pub struct TwoSideComposeOptions {
+    pub preset: TwoSidePreset,
+    pub auto_crop: bool,
+    pub enhance: bool,
+    pub side1_rotation_steps: u8,
+    pub side2_rotation_steps: u8,
+}
+
+const A4_300_W: u32 = 2480;
+const A4_300_H: u32 = 3508;
+
+/// Prepares a single scanned side (rotation, auto-crop, optional enhancement, and optional
+/// landscape orientation) before placing it onto a combined A4 layout.
+fn prepare_preset_side(
+    source: &DynamicImage,
+    rotation_steps: u8,
+    auto_crop: bool,
+    enhance: bool,
+    force_landscape: bool,
+) -> RgbImage {
+    let crop = if auto_crop {
+        auto_crop_document(source, rotation_steps)
+    } else {
+        CropRect::default()
+    };
+
+    let mut params = if enhance {
+        EditParams::normal_doc_preset()
+    } else {
+        EditParams::default()
+    };
+    params.rotation_steps = rotation_steps % 4;
+    params.crop = crop;
+
+    let mut processed = apply_edits(source, &params);
+    if force_landscape && processed.height() > processed.width() {
+        processed = processed.rotate90();
+    }
+    processed.to_rgb8()
+}
+
+fn fit_rgb_into(img: &RgbImage, max_w: u32, max_h: u32) -> RgbImage {
+    let (sw, sh) = img.dimensions();
+    if sw == 0 || sh == 0 || max_w == 0 || max_h == 0 {
+        return img.clone();
+    }
+    let scale = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
+    let tw = ((sw as f32 * scale).round() as u32).max(1);
+    let th = ((sh as f32 * scale).round() as u32).max(1);
+    if tw == sw && th == sh {
+        return img.clone();
+    }
+    DynamicImage::ImageRgb8(img.clone())
+        .resize_exact(tw, th, FilterType::Lanczos3)
+        .to_rgb8()
+}
+
+fn blit_rgb(canvas: &mut RgbImage, src: &RgbImage, dst_x: u32, dst_y: u32) {
+    let (cw, ch) = canvas.dimensions();
+    let (sw, sh) = src.dimensions();
+    for y in 0..sh {
+        let dy = dst_y + y;
+        if dy >= ch {
+            break;
+        }
+        for x in 0..sw {
+            let dx = dst_x + x;
+            if dx >= cw {
+                break;
+            }
+            canvas.put_pixel(dx, dy, *src.get_pixel(x, y));
+        }
+    }
+}
+
+/// Composes 1 or 2 scanned sides onto a crisp 300 DPI white A4 page according to the chosen
+/// ID card (top + middle) or Big Aadhaar (column-wise) layout preset.
+pub fn compose_two_sided_page(
+    side1: &DynamicImage,
+    side2: Option<&DynamicImage>,
+    opts: TwoSideComposeOptions,
+) -> DynamicImage {
+    match opts.preset {
+        TwoSidePreset::IdCardTopMiddle {
+            size,
+            auto_landscape,
+        } => {
+            let s1 = prepare_preset_side(
+                side1,
+                opts.side1_rotation_steps,
+                opts.auto_crop,
+                opts.enhance,
+                auto_landscape,
+            );
+            let s2 = side2.map(|img| {
+                prepare_preset_side(
+                    img,
+                    opts.side2_rotation_steps,
+                    opts.auto_crop,
+                    opts.enhance,
+                    auto_landscape,
+                )
+            });
+
+            let mut canvas = RgbImage::from_pixel(A4_300_W, A4_300_H, Rgb([255, 255, 255]));
+            let (slot_w_frac, slot_h_frac) = match size {
+                IdCardSize::Standard => (0.50_f32, 0.28_f32),
+                IdCardSize::Large => (0.68_f32, 0.34_f32),
+            };
+            let max_w = (A4_300_W as f32 * slot_w_frac).round() as u32;
+            let max_h = (A4_300_H as f32 * slot_h_frac).round() as u32;
+
+            let fitted1 = fit_rgb_into(&s1, max_w, max_h);
+            let top_y = (A4_300_H as f32 * 0.06).round() as u32;
+            let x1 = (A4_300_W.saturating_sub(fitted1.width())) / 2;
+            blit_rgb(&mut canvas, &fitted1, x1, top_y);
+
+            if let Some(s2_img) = s2 {
+                let fitted2 = fit_rgb_into(&s2_img, max_w, max_h);
+                let gap = (A4_300_H as f32 * 0.055).round() as u32;
+                let mid_y = (top_y + fitted1.height() + gap)
+                    .min(A4_300_H.saturating_sub(fitted2.height() + 60));
+                let x2 = (A4_300_W.saturating_sub(fitted2.width())) / 2;
+                blit_rgb(&mut canvas, &fitted2, x2, mid_y);
+            }
+
+            DynamicImage::ImageRgb8(canvas)
+        }
+        TwoSidePreset::AadhaarColumns { orientation } => {
+            let s1 = prepare_preset_side(
+                side1,
+                opts.side1_rotation_steps,
+                opts.auto_crop,
+                opts.enhance,
+                false,
+            );
+            let s2 = side2.map(|img| {
+                prepare_preset_side(
+                    img,
+                    opts.side2_rotation_steps,
+                    opts.auto_crop,
+                    opts.enhance,
+                    false,
+                )
+            });
+
+            let use_landscape = match orientation {
+                AadhaarOrientation::Portrait => false,
+                AadhaarOrientation::Landscape => true,
+                AadhaarOrientation::Auto => {
+                    let s1_wide = s1.width() as f32 > s1.height() as f32 * 1.15;
+                    let s2_wide = s2
+                        .as_ref()
+                        .is_none_or(|b| b.width() as f32 > b.height() as f32 * 1.15);
+                    s1_wide && s2_wide
+                }
+            };
+
+            let (cw, ch) = if use_landscape {
+                (A4_300_H, A4_300_W)
+            } else {
+                (A4_300_W, A4_300_H)
+            };
+
+            let mut canvas = RgbImage::from_pixel(cw, ch, Rgb([255, 255, 255]));
+            let margin_x = (cw as f32 * 0.05).round() as u32;
+            let margin_y = (ch as f32 * 0.05).round() as u32;
+            let col_gap = (cw as f32 * 0.04).round() as u32;
+            let col_w = (cw.saturating_sub(2 * margin_x + col_gap)) / 2;
+            let col_h = ch.saturating_sub(2 * margin_y);
+
+            let fitted1 = fit_rgb_into(&s1, col_w, col_h);
+            let x1 = margin_x + (col_w.saturating_sub(fitted1.width())) / 2;
+            blit_rgb(&mut canvas, &fitted1, x1, margin_y);
+
+            if let Some(s2_img) = s2 {
+                let fitted2 = fit_rgb_into(&s2_img, col_w, col_h);
+                let col2_start = margin_x + col_w + col_gap;
+                let x2 = col2_start + (col_w.saturating_sub(fitted2.width())) / 2;
+                blit_rgb(&mut canvas, &fitted2, x2, margin_y);
+            }
+
+            DynamicImage::ImageRgb8(canvas)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,5 +1768,99 @@ mod tests {
             },
         );
         assert_eq!(out.dimensions(), (8, 8));
+    }
+
+    #[test]
+    fn id_card_top_middle_stacks_vertically_on_a4() {
+        let mut front = RgbImage::from_pixel(240, 340, Rgb([252, 252, 252]));
+        // Vertical card on glass (100x150) — auto_landscape should rotate it horizontal
+        for y in 40..190 {
+            for x in 70..170 {
+                front.put_pixel(x, y, Rgb([30, 80, 160]));
+            }
+        }
+        let mut back = RgbImage::from_pixel(240, 340, Rgb([252, 252, 252]));
+        for y in 80..180 {
+            for x in 45..195 {
+                back.put_pixel(x, y, Rgb([180, 60, 40]));
+            }
+        }
+
+        let composed = compose_two_sided_page(
+            &DynamicImage::ImageRgb8(front),
+            Some(&DynamicImage::ImageRgb8(back)),
+            TwoSideComposeOptions {
+                preset: TwoSidePreset::IdCardTopMiddle {
+                    size: IdCardSize::Standard,
+                    auto_landscape: true,
+                },
+                auto_crop: true,
+                enhance: false,
+                side1_rotation_steps: 0,
+                side2_rotation_steps: 0,
+            },
+        );
+        assert_eq!(composed.dimensions(), (A4_300_W, A4_300_H));
+        let rgb = composed.to_rgb8();
+
+        // Top slot should hold blue front card; middle slot should hold red/orange back card;
+        // bottom area should remain clean white paper.
+        let top_px = rgb.get_pixel(A4_300_W / 2, 550).0;
+        let mid_px = rgb.get_pixel(A4_300_W / 2, 1450).0;
+        let bot_px = rgb.get_pixel(A4_300_W / 2, 3100).0;
+        assert!(
+            top_px[2] > top_px[0] + 40,
+            "expected blue front at top: {top_px:?}"
+        );
+        assert!(
+            mid_px[0] > mid_px[2] + 40,
+            "expected red back in middle: {mid_px:?}"
+        );
+        assert_eq!(bot_px, [255, 255, 255]);
+    }
+
+    #[test]
+    fn aadhaar_columns_places_sides_side_by_side() {
+        let mut left_strip = RgbImage::from_pixel(240, 340, Rgb([252, 252, 252]));
+        for y in 30..290 {
+            for x in 60..160 {
+                left_strip.put_pixel(x, y, Rgb([40, 120, 90]));
+            }
+        }
+        let mut right_strip = RgbImage::from_pixel(240, 340, Rgb([252, 252, 252]));
+        for y in 30..290 {
+            for x in 60..160 {
+                right_strip.put_pixel(x, y, Rgb([130, 50, 140]));
+            }
+        }
+
+        let composed = compose_two_sided_page(
+            &DynamicImage::ImageRgb8(left_strip),
+            Some(&DynamicImage::ImageRgb8(right_strip)),
+            TwoSideComposeOptions {
+                preset: TwoSidePreset::AadhaarColumns {
+                    orientation: AadhaarOrientation::Portrait,
+                },
+                auto_crop: true,
+                enhance: false,
+                side1_rotation_steps: 0,
+                side2_rotation_steps: 0,
+            },
+        );
+        assert_eq!(composed.dimensions(), (A4_300_W, A4_300_H));
+        let rgb = composed.to_rgb8();
+
+        let left_px = rgb.get_pixel(A4_300_W / 4, 800).0;
+        let center_gap = rgb.get_pixel(A4_300_W / 2, 800).0;
+        let right_px = rgb.get_pixel((A4_300_W * 3) / 4, 800).0;
+        assert!(
+            left_px[1] > left_px[0] + 30,
+            "left column color: {left_px:?}"
+        );
+        assert_eq!(center_gap, [255, 255, 255]);
+        assert!(
+            right_px[0] > right_px[1] + 30,
+            "right column color: {right_px:?}"
+        );
     }
 }

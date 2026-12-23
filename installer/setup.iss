@@ -1,5 +1,5 @@
 #define MyAppName "AnyPrint"
-#define MyAppVersion "0.1.10"
+#define MyAppVersion "0.1.11"
 #define MyAppPublisher "Abhijit Satyaki"
 #define MyAppURL "https://github.com/satyakiabhijit/anyprint"
 #define MyAppExeName "anyprint.exe"
