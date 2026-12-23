@@ -1852,12 +1852,50 @@ impl AnyPrintApp {
             match self.adjust_tab {
                 AdjustTab::Auto => {
                     let preset = self.settings.document_preset;
+                    let page_state = self.active_page().map(|p| {
+                        let e = &p.edit_params;
+                        let has_tone_or_enhance = e.enhance_document
+                            || e.brightness.abs() > 0.01
+                            || e.contrast.abs() > 0.01
+                            || e.black_point.abs() > 0.01
+                            || e.highlights.abs() > 0.01
+                            || e.sharpness.abs() > 0.01
+                            || (e.color_intensity - 1.0).abs() > 0.01
+                            || e.warmth.abs() > 0.01;
+                        let has_crop = !e.crop.is_full();
+                        let has_quad = e.perspective_quad.is_some();
+                        let is_bank_preset = e.enhance_document && e.rotation_steps == 1;
+                        let is_normal_preset = e.enhance_document && e.rotation_steps == 0;
+                        let any_edit =
+                            has_tone_or_enhance || has_crop || has_quad || e.rotation_steps != 0;
+                        (
+                            has_tone_or_enhance,
+                            has_crop,
+                            has_quad,
+                            is_bank_preset,
+                            is_normal_preset,
+                            any_edit,
+                        )
+                    });
+                    let (
+                        auto_active,
+                        crop_active,
+                        quad_active,
+                        page_bank,
+                        page_normal,
+                        has_any_edit,
+                    ) = page_state.unwrap_or((false, false, false, false, false, false));
+
                     let half_card_w = (ui.available_width() - 6.0) * 0.5;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
                         // Bank Passbook card
-                        let bank_active = preset == DocumentPreset::BankPassbook;
+                        let bank_active = if has_image {
+                            page_bank
+                        } else {
+                            preset == DocumentPreset::BankPassbook
+                        };
                         let bank_frame = egui::Frame::new()
                             .fill(if bank_active {
                                 ACCENT_BLUE_TINT
@@ -1921,7 +1959,11 @@ impl AnyPrintApp {
                         }
 
                         // Normal Doc card
-                        let normal_active = preset == DocumentPreset::NormalDoc;
+                        let normal_active = if has_image {
+                            page_normal
+                        } else {
+                            preset == DocumentPreset::NormalDoc
+                        };
                         let normal_frame = egui::Frame::new()
                             .fill(if normal_active {
                                 ACCENT_BLUE_TINT
@@ -2018,32 +2060,96 @@ impl AnyPrintApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let btn_w = (ui.available_width() - 6.0) / 2.0;
+
+                        let auto_label = if auto_active {
+                            "Auto Adjust (On)"
+                        } else {
+                            "Auto Adjust"
+                        };
                         let apply_btn = egui::Button::new(
-                            egui::RichText::new("Auto Adjust")
-                                .color(egui::Color32::WHITE)
+                            egui::RichText::new(auto_label)
+                                .color(if auto_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    TEXT_DARK
+                                })
                                 .strong(),
                         )
-                        .fill(ACCENT_BLUE)
+                        .fill(if auto_active {
+                            ACCENT_BLUE
+                        } else {
+                            egui::Color32::from_rgb(244, 247, 252)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if auto_active {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
                         .corner_radius(16.0)
                         .min_size(egui::vec2(btn_w, 30.0));
                         if ui.add_enabled(has_image, apply_btn).clicked() {
-                            self.apply_auto_adjust();
+                            if auto_active {
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    let saved_crop = page.edit_params.crop;
+                                    let saved_quad = page.edit_params.perspective_quad;
+                                    page.edit_params = EditParams {
+                                        crop: saved_crop,
+                                        perspective_quad: saved_quad,
+                                        ..Default::default()
+                                    };
+                                    changed = true;
+                                }
+                            } else {
+                                self.apply_auto_adjust();
+                            }
                         }
-                        if ui
-                            .add_enabled(
-                                has_image,
-                                egui::Button::new("Auto Crop")
-                                    .corner_radius(16.0)
-                                    .min_size(egui::vec2(btn_w, 30.0)),
-                            )
-                            .clicked()
-                        {
+
+                        let crop_label = if crop_active {
+                            "Auto Crop (On)"
+                        } else {
+                            "Auto Crop"
+                        };
+                        let crop_btn = egui::Button::new(
+                            egui::RichText::new(crop_label)
+                                .color(if crop_active { ACCENT_BLUE } else { TEXT_DARK })
+                                .strong(),
+                        )
+                        .fill(if crop_active {
+                            ACCENT_BLUE_TINT
+                        } else {
+                            egui::Color32::from_rgb(244, 247, 252)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if crop_active {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(16.0)
+                        .min_size(egui::vec2(btn_w, 30.0));
+                        if ui.add_enabled(has_image, crop_btn).clicked() {
                             if let Some(page) = self.pages.get_mut(idx) {
-                                page.edit_params.perspective_quad = None;
-                                page.edit_params.crop = auto_crop_document(
-                                    &page.original_image,
-                                    page.edit_params.rotation_steps,
-                                );
+                                if crop_active {
+                                    page.edit_params.crop = CropRect::default();
+                                    self.status_message = "Cleared crop.".to_owned();
+                                } else {
+                                    page.edit_params.perspective_quad = None;
+                                    let detected = auto_crop_document(
+                                        &page.original_image,
+                                        page.edit_params.rotation_steps,
+                                    );
+                                    self.status_message = if detected.is_full() {
+                                        "Document already fills the page cleanly.".to_owned()
+                                    } else {
+                                        "Applied auto-crop to detected document bounds.".to_owned()
+                                    };
+                                    page.edit_params.crop = detected;
+                                }
                                 self.crop_mode = false;
                                 self.quad_crop_mode = false;
                                 self.quad_drag_corner = None;
@@ -2056,47 +2162,88 @@ impl AnyPrintApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let half_w = (ui.available_width() - 6.0) / 2.0;
-                        let quad_label = if self.quad_crop_mode {
-                            "Cancel 4-Corner"
-                        } else {
-                            "4-Corner Crop"
-                        };
-                        let quad_btn = egui::Button::new(quad_label)
-                            .selected(self.quad_crop_mode)
+
+                        if self.quad_crop_mode {
+                            let apply_quad_btn = egui::Button::new(
+                                egui::RichText::new("Apply Crop")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(ACCENT_GREEN)
                             .corner_radius(16.0)
                             .min_size(egui::vec2(half_w, 28.0));
-                        if ui.add_enabled(has_image, quad_btn).clicked() {
-                            if self.quad_crop_mode {
+                            if ui.add_enabled(has_image, apply_quad_btn).clicked() {
+                                self.apply_quad_crop();
+                            }
+                            let cancel_quad_btn = egui::Button::new("Cancel")
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(half_w, 28.0));
+                            if ui.add(cancel_quad_btn).clicked() {
                                 self.cancel_quad_crop();
+                            }
+                        } else {
+                            let quad_label = if quad_active {
+                                "4-Corner (On)"
                             } else {
+                                "4-Corner Crop"
+                            };
+                            let quad_btn = egui::Button::new(
+                                egui::RichText::new(quad_label).color(if quad_active {
+                                    ACCENT_BLUE
+                                } else {
+                                    TEXT_DARK
+                                }),
+                            )
+                            .fill(if quad_active {
+                                ACCENT_BLUE_TINT
+                            } else {
+                                egui::Color32::from_rgb(244, 247, 252)
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if quad_active {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(16.0)
+                            .min_size(egui::vec2(half_w, 28.0));
+                            if ui.add_enabled(has_image, quad_btn).clicked() {
                                 self.enter_quad_crop_mode();
                             }
-                        }
-                        if ui
-                            .add_enabled(
-                                has_image,
-                                egui::Button::new("Reset to Original")
-                                    .fill(BG_CARD)
-                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .corner_radius(16.0)
-                                    .min_size(egui::vec2(half_w, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            if let Some(page) = self.pages.get_mut(idx) {
-                                page.edit_params = EditParams::default();
-                                self.zoom_factor = None;
-                                self.pan_offset = egui::Vec2::ZERO;
-                                self.crop_mode = false;
-                                self.quad_crop_mode = false;
-                                self.quad_drag_corner = None;
-                                changed = true;
+
+                            if ui
+                                .add_enabled(
+                                    has_image && has_any_edit,
+                                    egui::Button::new("Reset to Original")
+                                        .fill(BG_CARD)
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(16.0)
+                                        .min_size(egui::vec2(half_w, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    page.edit_params = EditParams::default();
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                    self.crop_mode = false;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
+                                    self.status_message = "Reset page to original scan.".to_owned();
+                                    changed = true;
+                                }
                             }
                         }
                     });
                 }
                 AdjustTab::Manual => {
-                    let mut toggle_quad_crop = false;
+                    let mut enter_quad_crop = false;
+                    let mut do_apply_quad = false;
+                    let mut do_cancel_quad = false;
                     if let Some(page) = self.pages.get_mut(idx) {
                         ui.add_enabled_ui(true, |ui| {
                             let enhance_btn = egui::Button::new(
@@ -2151,14 +2298,29 @@ impl AnyPrintApp {
                                     self.quad_crop_mode = false;
                                     self.quad_drag_corner = None;
                                 }
-                                let quad_btn = egui::Button::new(if self.quad_crop_mode {
-                                    "Cancel 4-Corner"
+                                if self.quad_crop_mode {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Apply Crop")
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(ACCENT_GREEN),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_apply_quad = true;
+                                    }
+                                    if ui.button("Cancel 4-Corner").clicked() {
+                                        do_cancel_quad = true;
+                                    }
                                 } else {
-                                    "4-Corner"
-                                })
-                                .selected(self.quad_crop_mode);
-                                if ui.add(quad_btn).clicked() {
-                                    toggle_quad_crop = true;
+                                    let quad_btn = egui::Button::new("4-Corner")
+                                        .selected(page.edit_params.perspective_quad.is_some());
+                                    if ui.add(quad_btn).clicked() {
+                                        enter_quad_crop = true;
+                                    }
                                 }
                                 if ui.button("Reset").clicked() {
                                     page.edit_params = EditParams::default();
@@ -2192,12 +2354,12 @@ impl AnyPrintApp {
                                 .color(TEXT_MUTED),
                         );
                     }
-                    if toggle_quad_crop {
-                        if self.quad_crop_mode {
-                            self.cancel_quad_crop();
-                        } else {
-                            self.enter_quad_crop_mode();
-                        }
+                    if do_apply_quad {
+                        self.apply_quad_crop();
+                    } else if do_cancel_quad {
+                        self.cancel_quad_crop();
+                    } else if enter_quad_crop {
+                        self.enter_quad_crop_mode();
                     }
                 }
             }
@@ -2991,36 +3153,53 @@ impl AnyPrintApp {
                         ui.colored_label(ACCENT_BLUE, "Drag on the page to crop");
                     });
                 } else if self.quad_crop_mode {
-                    let avail_w = ui.available_width();
+                    ui.add_space(4.0);
+                    let bar_w = 396.0_f32.min(ui.available_width() - 24.0);
+                    let side_pad = ((ui.available_width() - bar_w) * 0.5).max(0.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(((avail_w - 420.0) * 0.5).max(8.0));
-                        ui.label(
-                            egui::RichText::new("Drag 4 corners to page edges")
-                                .size(12.5)
-                                .strong()
-                                .color(ACCENT_BLUE),
-                        );
-                        ui.add_space(6.0);
-                        let apply_btn = egui::Button::new(
-                            egui::RichText::new("Apply Perspective")
-                                .size(12.0)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(ACCENT_BLUE)
-                        .corner_radius(14.0);
-                        if ui.add(apply_btn).clicked() {
-                            self.apply_quad_crop();
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("Cancel").size(12.0))
-                                    .corner_radius(14.0),
-                            )
-                            .clicked()
-                        {
-                            self.cancel_quad_crop();
-                        }
+                        ui.add_space(side_pad);
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_BLUE.gamma_multiply(0.4)))
+                            .corner_radius(16.0)
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Drag 4 corners to page edges")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_DARK),
+                                    );
+                                    ui.add_space(6.0);
+                                    let apply_btn = egui::Button::new(
+                                        egui::RichText::new("Apply Crop")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_GREEN)
+                                    .corner_radius(14.0)
+                                    .min_size(egui::vec2(92.0, 26.0));
+                                    if ui.add(apply_btn).clicked() {
+                                        self.apply_quad_crop();
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Cancel").size(12.0),
+                                            )
+                                            .fill(BG_CANVAS)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(14.0)
+                                            .min_size(egui::vec2(66.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cancel_quad_crop();
+                                    }
+                                });
+                            });
                     });
                 }
 
@@ -3229,6 +3408,151 @@ impl AnyPrintApp {
                             if !active {
                                 ui.painter().circle_filled(p, 3.0, ACCENT_BLUE);
                             }
+                        }
+
+                        // Magnifier glass loupe beside the actively dragged corner
+                        if let Some(ci) = self.quad_drag_corner {
+                            let updated_corners = self.editing_quad.corners();
+                            let pt = updated_corners[ci];
+                            let focus_pos = pts[ci];
+                            let loupe_size = 152.0_f32;
+                            let pad = 12.0_f32;
+
+                            let lx = if focus_pos.x > canvas_rect.center().x {
+                                (focus_pos.x - loupe_size - 34.0).max(canvas_rect.left() + pad)
+                            } else {
+                                (focus_pos.x + 34.0).min(canvas_rect.right() - loupe_size - pad)
+                            };
+                            let ly = if focus_pos.y > canvas_rect.center().y {
+                                (focus_pos.y - loupe_size - 34.0).max(canvas_rect.top() + pad)
+                            } else {
+                                (focus_pos.y + 34.0).min(canvas_rect.bottom() - loupe_size - pad)
+                            };
+                            let loupe_rect = egui::Rect::from_min_size(
+                                egui::pos2(lx, ly),
+                                egui::vec2(loupe_size, loupe_size),
+                            );
+
+                            let loupe_shadow =
+                                loupe_rect.expand(4.0).translate(egui::vec2(0.0, 3.0));
+                            ui.painter().rect_filled(
+                                loupe_shadow,
+                                12.0,
+                                egui::Color32::from_rgba_unmultiplied(15, 23, 42, 48),
+                            );
+                            ui.painter().rect_filled(loupe_rect, 10.0, BG_CANVAS);
+
+                            // Undistorted 1:1 zoomed UV region centered on the dragged corner
+                            let zoom_span_px =
+                                (tex_size.x.min(tex_size.y) * 0.14).clamp(48.0, 140.0);
+                            let half_u = (zoom_span_px * 0.5) / tex_size.x.max(1.0);
+                            let half_v = (zoom_span_px * 0.5) / tex_size.y.max(1.0);
+                            let u0 = pt.x - half_u;
+                            let u1 = pt.x + half_u;
+                            let v0 = pt.y - half_v;
+                            let v1 = pt.y + half_v;
+
+                            let cu0 = u0.max(0.0);
+                            let cu1 = u1.min(1.0);
+                            let cv0 = v0.max(0.0);
+                            let cv1 = v1.min(1.0);
+
+                            let clipped = ui.painter().with_clip_rect(loupe_rect);
+                            if cu1 > cu0 && cv1 > cv0 {
+                                let du = (u1 - u0).max(1e-5);
+                                let dv = (v1 - v0).max(1e-5);
+                                let draw_rect = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        loupe_rect.left()
+                                            + ((cu0 - u0) / du) * loupe_rect.width(),
+                                        loupe_rect.top()
+                                            + ((cv0 - v0) / dv) * loupe_rect.height(),
+                                    ),
+                                    egui::pos2(
+                                        loupe_rect.left()
+                                            + ((cu1 - u0) / du) * loupe_rect.width(),
+                                        loupe_rect.top()
+                                            + ((cv1 - v0) / dv) * loupe_rect.height(),
+                                    ),
+                                );
+                                let uv = egui::Rect::from_min_max(
+                                    egui::pos2(cu0, cv0),
+                                    egui::pos2(cu1, cv1),
+                                );
+                                clipped.image(tex_id, draw_rect, uv, egui::Color32::WHITE);
+                            }
+
+                            // Draw zoomed edge rays converging at the loupe center
+                            let lc = loupe_rect.center();
+                            let to_loupe = |q: Point2| {
+                                egui::pos2(
+                                    lc.x + ((q.x - pt.x) / (2.0 * half_u).max(1e-5))
+                                        * loupe_rect.width(),
+                                    lc.y + ((q.y - pt.y) / (2.0 * half_v).max(1e-5))
+                                        * loupe_rect.height(),
+                                )
+                            };
+                            let prev_pt = to_loupe(updated_corners[(ci + 3) % 4]);
+                            let next_pt = to_loupe(updated_corners[(ci + 1) % 4]);
+                            clipped.line_segment(
+                                [lc, prev_pt],
+                                egui::Stroke::new(2.0_f32, ACCENT_BLUE),
+                            );
+                            clipped.line_segment(
+                                [lc, next_pt],
+                                egui::Stroke::new(2.0_f32, ACCENT_BLUE),
+                            );
+
+                            // Precision target crosshair at the exact corner pixel
+                            let gap = 5.0_f32;
+                            let arm = 18.0_f32;
+                            let white_halo = egui::Stroke::new(3.0_f32, egui::Color32::WHITE);
+                            let cross_red = egui::Stroke::new(
+                                1.6_f32,
+                                egui::Color32::from_rgb(220, 38, 38),
+                            );
+                            for stroke in [white_halo, cross_red] {
+                                clipped.line_segment(
+                                    [lc - egui::vec2(arm, 0.0), lc - egui::vec2(gap, 0.0)],
+                                    stroke,
+                                );
+                                clipped.line_segment(
+                                    [lc + egui::vec2(gap, 0.0), lc + egui::vec2(arm, 0.0)],
+                                    stroke,
+                                );
+                                clipped.line_segment(
+                                    [lc - egui::vec2(0.0, arm), lc - egui::vec2(0.0, gap)],
+                                    stroke,
+                                );
+                                clipped.line_segment(
+                                    [lc + egui::vec2(0.0, gap), lc + egui::vec2(0.0, arm)],
+                                    stroke,
+                                );
+                            }
+                            clipped.circle_stroke(lc, gap, white_halo);
+                            clipped.circle_stroke(lc, gap, cross_red);
+
+                            // Outer border and corner label badge
+                            ui.painter().rect_stroke(
+                                loupe_rect,
+                                10.0,
+                                egui::Stroke::new(2.5_f32, ACCENT_BLUE),
+                                egui::StrokeKind::Outside,
+                            );
+                            let corner_names =
+                                ["Top-Left", "Top-Right", "Bottom-Right", "Bottom-Left"];
+                            let badge_rect = egui::Rect::from_min_size(
+                                loupe_rect.left_top() + egui::vec2(6.0, 6.0),
+                                egui::vec2(78.0, 18.0),
+                            );
+                            ui.painter().rect_filled(badge_rect, 6.0, ACCENT_BLUE);
+                            ui.painter().text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                corner_names[ci],
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::WHITE,
+                            );
                         }
                     } else {
                         if resp.dragged() && self.zoom_factor.is_some() {
