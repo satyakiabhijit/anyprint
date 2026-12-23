@@ -44,6 +44,75 @@ impl CropRect {
     }
 }
 
+/// Normalized 2D point in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Point2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point2 {
+    pub fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            x: self.x.clamp(0.0, 1.0),
+            y: self.y.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Four normalized `[0.0, 1.0]` corners in `(top_left, top_right, bottom_right, bottom_left)`
+/// order relative to the rotated image, used for 4-corner perspective correction.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PerspectiveQuad {
+    pub tl: Point2,
+    pub tr: Point2,
+    pub br: Point2,
+    pub bl: Point2,
+}
+
+impl Default for PerspectiveQuad {
+    fn default() -> Self {
+        Self {
+            tl: Point2::new(0.05, 0.05),
+            tr: Point2::new(0.95, 0.05),
+            br: Point2::new(0.95, 0.95),
+            bl: Point2::new(0.05, 0.95),
+        }
+    }
+}
+
+impl PerspectiveQuad {
+    /// Initializes a 4-corner quad from an axis-aligned `CropRect`.
+    pub fn from_crop_rect(crop: CropRect) -> Self {
+        let c = crop.sanitized();
+        Self {
+            tl: Point2::new(c.left, c.top),
+            tr: Point2::new(c.right, c.top),
+            br: Point2::new(c.right, c.bottom),
+            bl: Point2::new(c.left, c.bottom),
+        }
+    }
+
+    pub fn corners(&self) -> [Point2; 4] {
+        [self.tl, self.tr, self.br, self.bl]
+    }
+
+    pub fn set_corner(&mut self, index: usize, pt: Point2) {
+        let clamped = pt.clamped();
+        match index {
+            0 => self.tl = clamped,
+            1 => self.tr = clamped,
+            2 => self.br = clamped,
+            3 => self.bl = clamped,
+            _ => {}
+        }
+    }
+}
+
 /// All non-destructive edits applied to a scanned page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditParams {
@@ -67,6 +136,9 @@ pub struct EditParams {
     pub rotation_steps: u8,
     /// Normalized crop applied after rotation.
     pub crop: CropRect,
+    /// Optional 4-corner perspective crop applied after rotation (takes precedence over `crop`).
+    #[serde(default)]
+    pub perspective_quad: Option<PerspectiveQuad>,
 }
 
 impl Default for EditParams {
@@ -82,6 +154,7 @@ impl Default for EditParams {
             enhance_document: false,
             rotation_steps: 0,
             crop: CropRect::default(),
+            perspective_quad: None,
         }
     }
 }
@@ -101,6 +174,7 @@ impl EditParams {
             enhance_document: false,
             rotation_steps: 0,
             crop: CropRect::default(),
+            perspective_quad: None,
         }
     }
 
@@ -121,6 +195,7 @@ impl EditParams {
             enhance_document: true,
             rotation_steps: 1,
             crop: CropRect::default(),
+            perspective_quad: None,
         }
     }
 
@@ -363,7 +438,7 @@ fn find_main_span(
     Some((first, last))
 }
 
-/// Applies geometry (rotation + crop) only, keeping tonal values untouched.
+/// Applies geometry (rotation + 4-corner perspective warp or axis-aligned crop) only.
 /// Used for "Hold to Compare" with the original scan.
 pub fn apply_geometry(source: &DynamicImage, params: &EditParams) -> DynamicImage {
     let rotated = match params.rotation_steps % 4 {
@@ -372,6 +447,12 @@ pub fn apply_geometry(source: &DynamicImage, params: &EditParams) -> DynamicImag
         3 => source.rotate270(),
         _ => source.clone(),
     };
+
+    if let Some(quad) = params.perspective_quad {
+        if let Some(warped) = warp_perspective(&rotated, quad) {
+            return warped;
+        }
+    }
 
     let crop = params.crop.sanitized();
     if crop.is_full() {
@@ -389,6 +470,162 @@ pub fn apply_geometry(source: &DynamicImage, params: &EditParams) -> DynamicImag
         .min(h.saturating_sub(y));
 
     rotated.crop_imm(x, y, cw, ch)
+}
+
+/// Rectifies a quadrilateral `PerspectiveQuad` into a straight rectangular image
+/// using a planar homography and bilinear interpolation.
+pub fn warp_perspective(source: &DynamicImage, quad: PerspectiveQuad) -> Option<DynamicImage> {
+    let (src_w, src_h) = source.dimensions();
+    if src_w < 4 || src_h < 4 {
+        return None;
+    }
+
+    let fw = (src_w - 1) as f64;
+    let fh = (src_h - 1) as f64;
+
+    let src_pts = [
+        (
+            quad.tl.x.clamp(0.0, 1.0) as f64 * fw,
+            quad.tl.y.clamp(0.0, 1.0) as f64 * fh,
+        ),
+        (
+            quad.tr.x.clamp(0.0, 1.0) as f64 * fw,
+            quad.tr.y.clamp(0.0, 1.0) as f64 * fh,
+        ),
+        (
+            quad.br.x.clamp(0.0, 1.0) as f64 * fw,
+            quad.br.y.clamp(0.0, 1.0) as f64 * fh,
+        ),
+        (
+            quad.bl.x.clamp(0.0, 1.0) as f64 * fw,
+            quad.bl.y.clamp(0.0, 1.0) as f64 * fh,
+        ),
+    ];
+
+    let dist = |a: (f64, f64), b: (f64, f64)| -> f64 {
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+    };
+
+    let out_w = dist(src_pts[0], src_pts[1])
+        .max(dist(src_pts[3], src_pts[2]))
+        .round()
+        .clamp(16.0, src_w as f64 * 1.5) as u32;
+    let out_h = dist(src_pts[0], src_pts[3])
+        .max(dist(src_pts[1], src_pts[2]))
+        .round()
+        .clamp(16.0, src_h as f64 * 1.5) as u32;
+
+    let dst_pts = [
+        (0.0, 0.0),
+        ((out_w - 1) as f64, 0.0),
+        ((out_w - 1) as f64, (out_h - 1) as f64),
+        (0.0, (out_h - 1) as f64),
+    ];
+
+    let h = solve_homography(dst_pts, src_pts)?;
+    let src_rgb = source.to_rgb8();
+    let src_raw = src_rgb.as_raw();
+    let stride = src_w as usize * 3;
+    let max_x = (src_w - 1) as f64;
+    let max_y = (src_h - 1) as f64;
+
+    let mut out = RgbImage::new(out_w, out_h);
+
+    for dy in 0..out_h {
+        let fdy = dy as f64;
+        for dx in 0..out_w {
+            let fdx = dx as f64;
+            let denom = h[6] * fdx + h[7] * fdy + 1.0;
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let sx = ((h[0] * fdx + h[1] * fdy + h[2]) / denom).clamp(0.0, max_x);
+            let sy = ((h[3] * fdx + h[4] * fdy + h[5]) / denom).clamp(0.0, max_y);
+
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(src_w as usize - 1);
+            let y1 = (y0 + 1).min(src_h as usize - 1);
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let i00 = y0 * stride + x0 * 3;
+            let i10 = y0 * stride + x1 * 3;
+            let i01 = y1 * stride + x0 * 3;
+            let i11 = y1 * stride + x1 * 3;
+
+            let mut px = [0u8; 3];
+            for c in 0..3 {
+                let v = f64::from(src_raw[i00 + c]) * w00
+                    + f64::from(src_raw[i10 + c]) * w10
+                    + f64::from(src_raw[i01 + c]) * w01
+                    + f64::from(src_raw[i11 + c]) * w11;
+                px[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(dx, dy, Rgb(px));
+        }
+    }
+
+    Some(DynamicImage::ImageRgb8(out))
+}
+
+/// Solves for the 3x3 planar homography mapping `from` -> `to` (`h[8] == 1.0`).
+fn solve_homography(from: [(f64, f64); 4], to: [(f64, f64); 4]) -> Option<[f64; 8]> {
+    let mut a = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y) = from[i];
+        let (u, v) = to[i];
+        let r0 = i * 2;
+        let r1 = r0 + 1;
+        a[r0] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        a[r1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+
+    // Gaussian elimination with partial pivoting
+    for col in 0..8 {
+        let mut pivot_row = col;
+        let mut max_val = a[col][col].abs();
+        for (row, rdata) in a.iter().enumerate().skip(col + 1) {
+            if rdata[col].abs() > max_val {
+                max_val = rdata[col].abs();
+                pivot_row = row;
+            }
+        }
+        if max_val < 1e-10 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+        }
+
+        let pivot = a[col][col];
+        for val in a[col].iter_mut().skip(col) {
+            *val /= pivot;
+        }
+
+        for row in 0..8 {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col];
+            if factor.abs() > 1e-12 {
+                for c in col..9 {
+                    a[row][c] -= factor * a[col][c];
+                }
+            }
+        }
+    }
+
+    let mut h = [0.0_f64; 8];
+    for i in 0..8 {
+        h[i] = a[i][8];
+    }
+    Some(h)
 }
 
 /// Applies the complete non-destructive edit pipeline to a copy of `source`.
@@ -903,6 +1140,32 @@ mod tests {
         assert!((p.sharpness - 0.30).abs() < 1e-4);
         assert!((p.warmth - (-0.15)).abs() < 1e-4);
         assert!(p.color_intensity > 1.0);
+    }
+
+    #[test]
+    fn perspective_warp_rectifies_skewed_trapezoid() {
+        // White background with a skewed dark quadrilateral inside
+        let mut img = RgbImage::from_pixel(120, 120, Rgb([255, 255, 255]));
+        // Fill region inside quad roughly [20..100, 15..105]
+        for y in 20..100 {
+            for x in 20..100 {
+                img.put_pixel(x, y, Rgb([30, 40, 50]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let quad = PerspectiveQuad {
+            tl: Point2::new(0.25, 0.25),
+            tr: Point2::new(0.75, 0.25),
+            br: Point2::new(0.75, 0.75),
+            bl: Point2::new(0.25, 0.75),
+        };
+        let warped = warp_perspective(&orig, quad);
+        assert!(warped.is_some());
+        if let Some(w) = warped {
+            let rgb = w.to_rgb8();
+            let center = rgb.get_pixel(rgb.width() / 2, rgb.height() / 2).0;
+            assert!(center[0] < 60 && center[1] < 60);
+        }
     }
 
     #[test]

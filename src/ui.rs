@@ -6,6 +6,7 @@ use crate::printer::{
 };
 use crate::processing::{
     apply_edits, apply_geometry, auto_crop_document, make_preview_proxy, CropRect, EditParams,
+    PerspectiveQuad, Point2,
 };
 use crate::scanner::{
     list_scanners, pick_default_scanner_index, scan_flatbed, ScanRequest, ScanResult, ScannerDevice,
@@ -156,6 +157,10 @@ pub struct AnyPrintApp {
     crop_mode: bool,
     crop_drag_start: Option<egui::Pos2>,
     crop_drag_current: Option<egui::Pos2>,
+    quad_crop_mode: bool,
+    editing_quad: PerspectiveQuad,
+    quad_drag_corner: Option<usize>,
+    quad_backup: (CropRect, Option<PerspectiveQuad>),
 
     show_print_dialog: bool,
     show_print_more_options: bool,
@@ -260,6 +265,10 @@ impl AnyPrintApp {
             crop_mode: false,
             crop_drag_start: None,
             crop_drag_current: None,
+            quad_crop_mode: false,
+            editing_quad: PerspectiveQuad::default(),
+            quad_drag_corner: None,
+            quad_backup: (CropRect::default(), None),
             show_print_dialog: false,
             show_print_more_options: false,
             print_scope: PrintScope::AllPages,
@@ -313,6 +322,8 @@ impl AnyPrintApp {
         self.scan_stage_text = "Connecting to scanner...".to_owned();
         self.error_banner = None;
         self.crop_mode = false;
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
         self.status_message = "Scanning page from flatbed...".to_owned();
 
         let req = ScanRequest {
@@ -378,6 +389,8 @@ impl AnyPrintApp {
         self.import_stage_text = "Reading file...".to_owned();
         self.error_banner = None;
         self.crop_mode = false;
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
         self.status_message = "Importing PDF / image...".to_owned();
 
         let tx = self.event_tx.clone();
@@ -604,6 +617,8 @@ impl AnyPrintApp {
         };
         page.edit_params = Self::preset_params_for(&page.original_image, preset);
         self.crop_mode = false;
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
         self.queue_preview_update(idx);
     }
 
@@ -613,6 +628,57 @@ impl AnyPrintApp {
             other => other,
         };
         self.apply_preset_to_current(preset);
+    }
+
+    fn enter_quad_crop_mode(&mut self) {
+        let idx = self.current_page;
+        let Some(page) = self.pages.get_mut(idx) else {
+            return;
+        };
+        self.quad_backup = (page.edit_params.crop, page.edit_params.perspective_quad);
+
+        let initial = if let Some(q) = page.edit_params.perspective_quad {
+            q
+        } else if !page.edit_params.crop.is_full() {
+            PerspectiveQuad::from_crop_rect(page.edit_params.crop)
+        } else {
+            let auto = auto_crop_document(&page.original_image, page.edit_params.rotation_steps);
+            if auto.is_full() {
+                PerspectiveQuad::default()
+            } else {
+                PerspectiveQuad::from_crop_rect(auto)
+            }
+        };
+
+        self.editing_quad = initial;
+        page.edit_params.perspective_quad = None;
+        page.edit_params.crop = CropRect::default();
+        self.quad_crop_mode = true;
+        self.crop_mode = false;
+        self.quad_drag_corner = None;
+        self.queue_preview_update(idx);
+    }
+
+    fn apply_quad_crop(&mut self) {
+        let idx = self.current_page;
+        if let Some(page) = self.pages.get_mut(idx) {
+            page.edit_params.perspective_quad = Some(self.editing_quad);
+            page.edit_params.crop = CropRect::default();
+        }
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
+        self.queue_preview_update(idx);
+    }
+
+    fn cancel_quad_crop(&mut self) {
+        let idx = self.current_page;
+        if let Some(page) = self.pages.get_mut(idx) {
+            page.edit_params.crop = self.quad_backup.0;
+            page.edit_params.perspective_quad = self.quad_backup.1;
+        }
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
+        self.queue_preview_update(idx);
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -727,6 +793,8 @@ impl AnyPrintApp {
                             self.zoom_factor = None;
                             self.pan_offset = egui::Vec2::ZERO;
                             self.crop_mode = false;
+                            self.quad_crop_mode = false;
+                            self.quad_drag_corner = None;
                             self.error_banner = None;
                             self.status_message = format!(
                                 "Scanned Page {} ({w} × {h} px at {dpi} DPI)",
@@ -816,6 +884,8 @@ impl AnyPrintApp {
                             self.zoom_factor = None;
                             self.pan_offset = egui::Vec2::ZERO;
                             self.crop_mode = false;
+                            self.quad_crop_mode = false;
+                            self.quad_drag_corner = None;
                             self.error_banner = None;
                             self.status_message = format!("Loaded {count} page(s).");
 
@@ -1059,6 +1129,8 @@ impl AnyPrintApp {
         self.zoom_factor = None;
         self.pan_offset = egui::Vec2::ZERO;
         self.crop_mode = false;
+        self.quad_crop_mode = false;
+        self.quad_drag_corner = None;
         self.error_banner = None;
         self.active_view = RailView::Workspace;
         self.status_message =
@@ -1828,39 +1900,64 @@ impl AnyPrintApp {
                             .clicked()
                         {
                             if let Some(page) = self.pages.get_mut(idx) {
+                                page.edit_params.perspective_quad = None;
                                 page.edit_params.crop = auto_crop_document(
                                     &page.original_image,
                                     page.edit_params.rotation_steps,
                                 );
                                 self.crop_mode = false;
+                                self.quad_crop_mode = false;
+                                self.quad_drag_corner = None;
                                 changed = true;
                             }
                         }
                     });
 
                     ui.add_space(4.0);
-                    if Self::pill_action_button(
-                        ui,
-                        has_image,
-                        "Reset to Original",
-                        PillStyle {
-                            fill: BG_CARD,
-                            text_color: TEXT_DARK,
-                            stroke: egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            height: 28.0,
-                        },
-                        None,
-                    ) {
-                        if let Some(page) = self.pages.get_mut(idx) {
-                            page.edit_params = EditParams::default();
-                            self.zoom_factor = None;
-                            self.pan_offset = egui::Vec2::ZERO;
-                            self.crop_mode = false;
-                            changed = true;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let half_w = (ui.available_width() - 6.0) / 2.0;
+                        let quad_label = if self.quad_crop_mode {
+                            "Cancel 4-Corner"
+                        } else {
+                            "4-Corner Crop"
+                        };
+                        let quad_btn = egui::Button::new(quad_label)
+                            .selected(self.quad_crop_mode)
+                            .corner_radius(16.0)
+                            .min_size(egui::vec2(half_w, 28.0));
+                        if ui.add_enabled(has_image, quad_btn).clicked() {
+                            if self.quad_crop_mode {
+                                self.cancel_quad_crop();
+                            } else {
+                                self.enter_quad_crop_mode();
+                            }
                         }
-                    }
+                        if ui
+                            .add_enabled(
+                                has_image,
+                                egui::Button::new("Reset to Original")
+                                    .fill(BG_CARD)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(half_w, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(page) = self.pages.get_mut(idx) {
+                                page.edit_params = EditParams::default();
+                                self.zoom_factor = None;
+                                self.pan_offset = egui::Vec2::ZERO;
+                                self.crop_mode = false;
+                                self.quad_crop_mode = false;
+                                self.quad_drag_corner = None;
+                                changed = true;
+                            }
+                        }
+                    });
                 }
                 AdjustTab::Manual => {
+                    let mut toggle_quad_crop = false;
                     if let Some(page) = self.pages.get_mut(idx) {
                         ui.add_enabled_ui(true, |ui| {
                             let enhance_btn = egui::Button::new(
@@ -1893,7 +1990,7 @@ impl AnyPrintApp {
                             }
 
                             ui.add_space(5.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Rotate L").clicked() {
                                     page.edit_params.rotate_ccw();
                                     changed = true;
@@ -1912,19 +2009,35 @@ impl AnyPrintApp {
                                     self.crop_mode = !self.crop_mode;
                                     self.crop_drag_start = None;
                                     self.crop_drag_current = None;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
+                                }
+                                let quad_btn = egui::Button::new(if self.quad_crop_mode {
+                                    "Cancel 4-Corner"
+                                } else {
+                                    "4-Corner"
+                                })
+                                .selected(self.quad_crop_mode);
+                                if ui.add(quad_btn).clicked() {
+                                    toggle_quad_crop = true;
                                 }
                                 if ui.button("Reset").clicked() {
                                     page.edit_params = EditParams::default();
                                     self.zoom_factor = None;
                                     self.pan_offset = egui::Vec2::ZERO;
                                     self.crop_mode = false;
+                                    self.quad_crop_mode = false;
+                                    self.quad_drag_corner = None;
                                     changed = true;
                                 }
                             });
 
-                            if !page.edit_params.crop.is_full() && ui.button("Clear Crop").clicked()
+                            if (!page.edit_params.crop.is_full()
+                                || page.edit_params.perspective_quad.is_some())
+                                && ui.button("Clear Crop").clicked()
                             {
                                 page.edit_params.crop = CropRect::default();
+                                page.edit_params.perspective_quad = None;
                                 changed = true;
                             }
 
@@ -1939,6 +2052,13 @@ impl AnyPrintApp {
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
+                    }
+                    if toggle_quad_crop {
+                        if self.quad_crop_mode {
+                            self.cancel_quad_crop();
+                        } else {
+                            self.enter_quad_crop_mode();
+                        }
                     }
                 }
             }
@@ -2731,6 +2851,38 @@ impl AnyPrintApp {
                     ui.vertical_centered(|ui| {
                         ui.colored_label(ACCENT_BLUE, "Drag on the page to crop");
                     });
+                } else if self.quad_crop_mode {
+                    let avail_w = ui.available_width();
+                    ui.horizontal(|ui| {
+                        ui.add_space(((avail_w - 420.0) * 0.5).max(8.0));
+                        ui.label(
+                            egui::RichText::new("Drag 4 corners to page edges")
+                                .size(12.5)
+                                .strong()
+                                .color(ACCENT_BLUE),
+                        );
+                        ui.add_space(6.0);
+                        let apply_btn = egui::Button::new(
+                            egui::RichText::new("Apply Perspective")
+                                .size(12.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(14.0);
+                        if ui.add(apply_btn).clicked() {
+                            self.apply_quad_crop();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Cancel").size(12.0))
+                                    .corner_radius(14.0),
+                            )
+                            .clicked()
+                        {
+                            self.cancel_quad_crop();
+                        }
+                    });
                 }
 
                 let active_tex_id = self.active_page().and_then(|page| {
@@ -2848,6 +3000,97 @@ impl AnyPrintApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
+                    } else if self.quad_crop_mode {
+                        let corners = self.editing_quad.corners();
+                        let to_screen = |pt: Point2| {
+                            egui::pos2(
+                                img_rect.left() + pt.x * img_rect.width(),
+                                img_rect.top() + pt.y * img_rect.height(),
+                            )
+                        };
+                        let mut pts = [
+                            to_screen(corners[0]),
+                            to_screen(corners[1]),
+                            to_screen(corners[2]),
+                            to_screen(corners[3]),
+                        ];
+
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let mut best: Option<(usize, f32)> = None;
+                                for (i, p) in pts.iter().enumerate() {
+                                    let dist = p.distance(pos);
+                                    if dist <= 32.0
+                                        && best.is_none_or(|(_, best_d)| dist < best_d)
+                                    {
+                                        best = Some((i, dist));
+                                    }
+                                }
+                                self.quad_drag_corner = best.map(|(i, _)| i);
+                            }
+                        } else if resp.dragged() {
+                            if let (Some(ci), Some(pos)) =
+                                (self.quad_drag_corner, resp.interact_pointer_pos())
+                            {
+                                let clamped = img_rect.clamp(pos);
+                                let nx = ((clamped.x - img_rect.left())
+                                    / img_rect.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                                let ny = ((clamped.y - img_rect.top())
+                                    / img_rect.height().max(1.0))
+                                .clamp(0.0, 1.0);
+                                self.editing_quad.set_corner(ci, Point2::new(nx, ny));
+                                pts[ci] = to_screen(self.editing_quad.corners()[ci]);
+                            }
+                        } else if resp.drag_stopped() {
+                            self.quad_drag_corner = None;
+                        }
+
+                        if resp.hovered() && self.quad_drag_corner.is_none() {
+                            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll.abs() > 0.5 {
+                                let cur = self.zoom_factor.unwrap_or(1.0);
+                                let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                                self.zoom_factor = Some((cur * factor).clamp(0.25, 4.0));
+                            }
+                        }
+
+                        let hover_corner = ctx
+                            .input(|i| i.pointer.hover_pos())
+                            .and_then(|pos| {
+                                pts.iter()
+                                    .enumerate()
+                                    .filter_map(|(i, p)| {
+                                        let d = p.distance(pos);
+                                        (d <= 22.0).then_some((i, d))
+                                    })
+                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                    .map(|(i, _)| i)
+                            });
+
+                        let edge_stroke = egui::Stroke::new(2.5_f32, ACCENT_BLUE);
+                        for i in 0..4 {
+                            ui.painter()
+                                .line_segment([pts[i], pts[(i + 1) % 4]], edge_stroke);
+                        }
+                        for (i, &p) in pts.iter().enumerate() {
+                            let active =
+                                self.quad_drag_corner == Some(i) || hover_corner == Some(i);
+                            let radius = if active { 11.0 } else { 9.0 };
+                            ui.painter().circle_filled(
+                                p,
+                                radius,
+                                if active { ACCENT_BLUE } else { BG_CARD },
+                            );
+                            ui.painter().circle_stroke(
+                                p,
+                                radius,
+                                egui::Stroke::new(2.5_f32, ACCENT_BLUE),
+                            );
+                            if !active {
+                                ui.painter().circle_filled(p, 3.0, ACCENT_BLUE);
+                            }
+                        }
                     } else {
                         if resp.dragged() && self.zoom_factor.is_some() {
                             self.pan_offset += resp.drag_delta();
@@ -2915,6 +3158,8 @@ impl AnyPrintApp {
                         if can_prev && prev_resp.on_hover_text("Previous Page").clicked() {
                             self.current_page -= 1;
                             self.crop_mode = false;
+                            self.quad_crop_mode = false;
+                            self.quad_drag_corner = None;
                         }
 
                         // Next page button (right side)
@@ -2965,6 +3210,8 @@ impl AnyPrintApp {
                         if can_next && next_resp.on_hover_text("Next Page").clicked() {
                             self.current_page += 1;
                             self.crop_mode = false;
+                            self.quad_crop_mode = false;
+                            self.quad_drag_corner = None;
                         }
                     }
                 } else {
@@ -3046,6 +3293,8 @@ impl AnyPrintApp {
                                     {
                                         self.current_page -= 1;
                                         self.crop_mode = false;
+                                        self.quad_crop_mode = false;
+                                        self.quad_drag_corner = None;
                                     }
                                     ui.label(
                                         egui::RichText::new(&info_text)
@@ -3062,6 +3311,8 @@ impl AnyPrintApp {
                                     {
                                         self.current_page += 1;
                                         self.crop_mode = false;
+                                        self.quad_crop_mode = false;
+                                        self.quad_drag_corner = None;
                                     }
                                     if !self.pages.is_empty() {
                                         ui.separator();
@@ -3083,6 +3334,8 @@ impl AnyPrintApp {
                                                 self.current_page = self.pages.len() - 1;
                                             }
                                             self.crop_mode = false;
+                                            self.quad_crop_mode = false;
+                                            self.quad_drag_corner = None;
                                         }
                                     }
                                 });
