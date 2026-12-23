@@ -1,6 +1,6 @@
-# Contributing to Scan & Print (anyprint)
+# Contributing to AnyPrint
 
-Thank you for your interest in contributing to **Scan & Print**!
+Thank you for your interest in contributing to **AnyPrint**!
 
 ## Development Setup
 

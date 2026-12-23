@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Scan &amp; Print Logo" width="110" />
+  <img src="assets/logo.png" alt="AnyPrint Logo" width="110" />
 </p>
 
-<h1 align="center">Scan &amp; Print (<code>anyprint</code>)</h1>
+<h1 align="center">AnyPrint</h1>
 
 <p align="center">
   <a href="https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml"><img src="https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Scan &amp; Print Windows 11 App Screenshot" width="900" />
+  <img src="assets/screenshot.png" alt="AnyPrint Windows 11 App Screenshot" width="900" />
 </p>
 
 ---
@@ -24,8 +24,8 @@
 
 1. Go to the [**Releases**](https://github.com/satyakiabhijit/anyprint/releases) page.
 2. Download either:
-   - **`ScanAndPrint-Setup-x64.exe`** *(Recommended)* — Double-click to install with Start Menu / Desktop shortcuts and clean Windows uninstaller.
-   - **`ScanAndPrint-Windows-x64.zip`** — Portable version; extract and run `scan-and-print.exe` directly with no installation required.
+   - **`AnyPrint-Setup-x64.exe`** *(Recommended)* — Double-click to install with Start Menu / Desktop shortcuts and clean Windows uninstaller.
+   - **`AnyPrint-Windows-x64.zip`** — Portable version; extract and run `anyprint.exe` directly with no installation required.
 3. Connect your Canon USB printer/scanner (e.g., Canon G2010) and make sure the Canon Windows driver is installed.
 
 ---
@@ -38,13 +38,14 @@
   - Click **`+ Add Page (Scan Next)`** to build multi-page documents from the flatbed.
   - Navigate pages with `<` / `>` buttons on either side of the preview.
   - Start fresh anytime with the **`+`** button above **Home** in the left rail (without auto-scanning).
-- **One-Click Bank Passbook & Document Enhancement**:
-  - **Auto Adjust** & **Auto Crop**: Automatically rotates upright (`90° CW`), detects document boundaries on the glass, whitens paper cast, and darkens faint dot-matrix text while preserving stamps and photos.
+- **One-Click Document Presets (`Bank Passbook` & `Normal Doc`)**:
+  - **Bank Passbook**: Automatically rotates upright (`90° CW`), detects document boundaries, whitens paper cast, and darkens faint dot-matrix text while preserving stamps and photos.
+  - **Normal Doc**: Gentle detailing and natural tonal enhancement across all parameters for standard A4/Letter documents, certificates, and receipts.
   - **Manual Tab**: Fine-tune **Brightness**, **Contrast**, **Black Point**, **Highlights**, **Sharpness**, **Colour Depth** (Xerox-style deep saturation), and **Warmth**, plus **Rotate**, interactive drag **Crop**, **Zoom/Pan**, **Reset**, and **Hold-to-Compare**.
 - **Simple Photocopy Printing (Windows GDI)**:
   - Clean **Print Page** popup with **Copies (`1–99`)**, **All Pages / Current Page**, **Grayscale (B&W)** defaulted to save ink (or **Colour**), and collapsible **More Options** (**A4 / Letter**, **Draft / Normal / High**, **Fit to Page / Actual Size**).
 - **Multi-Page PDF & PNG Export**: Save all scanned pages as a single multi-page PDF at exact physical DPI, or export PNGs.
-- **Persistent Settings & Session History**: Remembers your last device and preferences in `%APPDATA%\ScanAndPrint\ScanAndPrint\settings.json`, plus a **Recent Scans** gallery for the current session.
+- **Persistent Settings & Session History**: Remembers your last device and preferences in `%APPDATA%\AnyPrint\AnyPrint\settings.json`, plus a **Recent Scans** gallery for the current session.
 
 ---
 
@@ -72,7 +73,7 @@ cargo test
 cargo build --release
 ```
 
-The standalone executable will be at `target\release\scan-and-print.exe`.
+The standalone executable will be at `target\release\anyprint.exe`.
 
 ---
 

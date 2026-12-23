@@ -87,6 +87,23 @@ impl Default for EditParams {
 }
 
 impl EditParams {
+    /// Normal Document enhancement preset: gentle detailing across all sliders
+    /// (less aggressive than Bank Passbook, keeps upright orientation and natural tones).
+    pub fn normal_doc_preset() -> Self {
+        Self {
+            brightness: -0.04,
+            contrast: 0.12,
+            black_point: 0.06,
+            highlights: 0.10,
+            sharpness: 0.18,
+            color_intensity: 1.15,
+            warmth: -0.05,
+            enhance_document: false,
+            rotation_steps: 0,
+            crop: CropRect::default(),
+        }
+    }
+
     /// Default Bank Passbook enhancement preset tuned for Canon G2010 passbook scans:
     /// - Rotate 90° CW so landscape passbook text reads upright
     /// - Chroma-aware document enhancement (darkens faint dot-matrix text without crushing photo/stamps)
@@ -685,6 +702,18 @@ mod tests {
         };
         let out = apply_edits(&orig, &params);
         assert_eq!(out.dimensions(), (10, 20));
+    }
+
+    #[test]
+    fn normal_doc_preset_is_gentler_than_bank_passbook() {
+        let bank = EditParams::bank_passbook_preset();
+        let normal = EditParams::normal_doc_preset();
+        assert_eq!(normal.rotation_steps, 0);
+        assert!(normal.contrast > 0.0 && normal.contrast < bank.contrast);
+        assert!(normal.black_point > 0.0 && normal.black_point < bank.black_point);
+        assert!(normal.sharpness > 0.0 && normal.sharpness < bank.sharpness);
+        assert!(normal.color_intensity > 1.0 && normal.color_intensity < bank.color_intensity);
+        assert!(normal.brightness < 0.0 && normal.brightness > bank.brightness);
     }
 
     #[test]

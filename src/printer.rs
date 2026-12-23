@@ -246,7 +246,7 @@ where
     }
     let _dc_guard = DcGuard(hdc);
 
-    let doc_name = to_wide_null("Scan & Print Document");
+    let doc_name = to_wide_null("AnyPrint Document");
     let doc_info = DOCINFOW {
         cbSize: size_of::<DOCINFOW>() as i32,
         lpszDocName: PCWSTR(doc_name.as_ptr()),

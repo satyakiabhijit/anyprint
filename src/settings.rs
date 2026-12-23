@@ -39,6 +39,25 @@ impl ScanColorMode {
     }
 }
 
+/// Automatic post-scan enhancement preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DocumentPreset {
+    #[default]
+    BankPassbook,
+    NormalDoc,
+    None,
+}
+
+impl DocumentPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BankPassbook => "Bank Passbook",
+            Self::NormalDoc => "Normal Doc",
+            Self::None => "Off",
+        }
+    }
+}
+
 /// Supported paper sizes for printing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PaperSize {
@@ -104,10 +123,6 @@ fn default_copies() -> u16 {
     1
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Persistent user settings saved between sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -117,8 +132,8 @@ pub struct AppSettings {
     pub scan_dpi: ScanDpi,
     #[serde(default)]
     pub scan_color: ScanColorMode,
-    #[serde(default = "default_true")]
-    pub bank_passbook_mode: bool,
+    #[serde(default)]
+    pub document_preset: DocumentPreset,
     #[serde(default = "default_copies")]
     pub print_copies: u16,
     #[serde(default)]
@@ -138,7 +153,7 @@ impl Default for AppSettings {
             last_printer_name: None,
             scan_dpi: ScanDpi::default(),
             scan_color: ScanColorMode::default(),
-            bank_passbook_mode: true,
+            document_preset: DocumentPreset::default(),
             print_copies: 1,
             paper_size: PaperSize::default(),
             print_color: PrintColorMode::default(),
@@ -150,7 +165,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn settings_path() -> Option<PathBuf> {
-        ProjectDirs::from("com", "ScanAndPrint", "ScanAndPrint")
+        ProjectDirs::from("com", "AnyPrint", "AnyPrint")
             .map(|dirs| dirs.config_dir().join("settings.json"))
     }
 

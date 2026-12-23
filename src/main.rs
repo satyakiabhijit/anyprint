@@ -8,11 +8,11 @@ mod scanner;
 mod settings;
 mod ui;
 
-use crate::ui::ScanAndPrintApp;
+use crate::ui::AnyPrintApp;
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Scan & Print")
+        .with_title("AnyPrint")
         .with_inner_size([1180.0, 790.0])
         .with_min_inner_size([920.0, 680.0]);
 
@@ -26,8 +26,8 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Scan & Print",
+        "AnyPrint",
         native_options,
-        Box::new(|cc| Ok(Box::new(ScanAndPrintApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(AnyPrintApp::new(cc)))),
     )
 }

@@ -1,6 +1,6 @@
 [package]
-name = "scan-and-print"
-version = "0.1.1"
+name = "anyprint"
+version = "0.1.2"
 edition = "2021"
 description = "Simple photocopy-style Windows app for Canon USB scanners and printers"
 license = "MIT"

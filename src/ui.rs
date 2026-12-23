@@ -10,7 +10,8 @@ use crate::scanner::{
     list_scanners, pick_default_scanner_index, scan_flatbed, ScanRequest, ScanResult, ScannerDevice,
 };
 use crate::settings::{
-    AppSettings, PaperSize, PrintColorMode, PrintQuality, PrintScaling, ScanColorMode, ScanDpi,
+    AppSettings, DocumentPreset, PaperSize, PrintColorMode, PrintQuality, PrintScaling,
+    ScanColorMode, ScanDpi,
 };
 use eframe::egui;
 use image::DynamicImage;
@@ -113,7 +114,7 @@ struct PillStyle {
     height: f32,
 }
 
-pub struct ScanAndPrintApp {
+pub struct AnyPrintApp {
     settings: AppSettings,
     scanners: Vec<ScannerDevice>,
     printers: Vec<PrinterDevice>,
@@ -155,7 +156,7 @@ pub struct ScanAndPrintApp {
     edit_tx: Sender<EditJob>,
 }
 
-impl ScanAndPrintApp {
+impl AnyPrintApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = BG_CANVAS;
@@ -457,13 +458,7 @@ impl ScanAndPrintApp {
 
     fn build_scanned_page(&self, image: Arc<DynamicImage>, dpi: u32) -> ScannedPage {
         let proxy = Arc::new(make_preview_proxy(&image, PREVIEW_MAX_EDGE));
-        let edit_params = if self.settings.bank_passbook_mode {
-            let mut preset = EditParams::bank_passbook_preset();
-            preset.crop = auto_crop_document(&image, preset.rotation_steps);
-            preset
-        } else {
-            EditParams::default()
-        };
+        let edit_params = Self::preset_params_for(&image, self.settings.document_preset);
 
         ScannedPage {
             original_image: image,
@@ -473,6 +468,22 @@ impl ScanAndPrintApp {
             edit_generation: 0,
             preview_texture: None,
             compare_texture: None,
+        }
+    }
+
+    fn preset_params_for(image: &DynamicImage, preset: DocumentPreset) -> EditParams {
+        match preset {
+            DocumentPreset::BankPassbook => {
+                let mut p = EditParams::bank_passbook_preset();
+                p.crop = auto_crop_document(image, p.rotation_steps);
+                p
+            }
+            DocumentPreset::NormalDoc => {
+                let mut p = EditParams::normal_doc_preset();
+                p.crop = auto_crop_document(image, p.rotation_steps);
+                p
+            }
+            DocumentPreset::None => EditParams::default(),
         }
     }
 
@@ -490,16 +501,22 @@ impl ScanAndPrintApp {
         });
     }
 
-    fn apply_auto_adjust(&mut self) {
+    fn apply_preset_to_current(&mut self, preset: DocumentPreset) {
         let idx = self.current_page;
         let Some(page) = self.pages.get_mut(idx) else {
             return;
         };
-        let mut preset = EditParams::bank_passbook_preset();
-        preset.crop = auto_crop_document(&page.original_image, preset.rotation_steps);
-        page.edit_params = preset;
+        page.edit_params = Self::preset_params_for(&page.original_image, preset);
         self.crop_mode = false;
         self.queue_preview_update(idx);
+    }
+
+    fn apply_auto_adjust(&mut self) {
+        let preset = match self.settings.document_preset {
+            DocumentPreset::None => DocumentPreset::NormalDoc,
+            other => other,
+        };
+        self.apply_preset_to_current(preset);
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -833,18 +850,6 @@ impl ScanAndPrintApp {
         painter.line_segment([c + egui::vec2(-5.0, 5.5), c + egui::vec2(5.0, 5.5)], s);
     }
 
-    fn paint_bank_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
-        let c = rect.center();
-        let s = egui::Stroke::new(1.5_f32, fg);
-        painter.line_segment([c + egui::vec2(-7.0, -2.0), c + egui::vec2(0.0, -6.5)], s);
-        painter.line_segment([c + egui::vec2(0.0, -6.5), c + egui::vec2(7.0, -2.0)], s);
-        painter.line_segment([c + egui::vec2(-7.0, -2.0), c + egui::vec2(7.0, -2.0)], s);
-        for dx in [-4.0_f32, 0.0, 4.0] {
-            painter.line_segment([c + egui::vec2(dx, -2.0), c + egui::vec2(dx, 4.5)], s);
-        }
-        painter.line_segment([c + egui::vec2(-7.5, 5.0), c + egui::vec2(7.5, 5.0)], s);
-    }
-
     fn paint_printer_badge(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
         let c = rect.center();
         let stroke = egui::Stroke::new(1.7_f32, fg);
@@ -1159,7 +1164,7 @@ impl ScanAndPrintApp {
                     ui.add_space(10.0);
 
                     let items = [
-                        (RailView::Workspace, "Scan & Print"),
+                        (RailView::Workspace, "AnyPrint"),
                         (RailView::Recent, "Recent Scans"),
                         (RailView::Settings, "Default Settings"),
                         (RailView::Help, "Help & Tips"),
@@ -1462,66 +1467,143 @@ impl ScanAndPrintApp {
 
             match self.adjust_tab {
                 AdjustTab::Auto => {
-                    let pb_active = self.settings.bank_passbook_mode;
-                    let pb_frame = egui::Frame::new()
-                        .fill(if pb_active {
-                            ACCENT_BLUE_TINT
-                        } else {
-                            egui::Color32::from_rgb(248, 250, 253)
-                        })
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            if pb_active {
-                                ACCENT_BLUE
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(12.0)
-                        .inner_margin(9.0);
+                    let preset = self.settings.document_preset;
+                    let half_card_w = (ui.available_width() - 6.0) * 0.5;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let pb_resp = pb_frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (icon_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                            ui.painter()
-                                .circle_filled(icon_rect.center(), 14.0, BG_CARD);
-                            Self::paint_bank_icon(ui.painter(), icon_rect, ACCENT_BLUE);
+                        // Bank Passbook card
+                        let bank_active = preset == DocumentPreset::BankPassbook;
+                        let bank_frame = egui::Frame::new()
+                            .fill(if bank_active {
+                                ACCENT_BLUE_TINT
+                            } else {
+                                egui::Color32::from_rgb(248, 250, 253)
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if bank_active {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(10.0)
+                            .inner_margin(8.0);
+
+                        let bank_resp = bank_frame.show(ui, |ui| {
+                            ui.set_width(half_card_w - 18.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("Bank Passbook")
                                             .strong()
-                                            .size(13.0)
-                                            .color(TEXT_DARK),
+                                            .size(12.5)
+                                            .color(if bank_active {
+                                                ACCENT_BLUE
+                                            } else {
+                                                TEXT_DARK
+                                            }),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let badge = if pb_active { "Active" } else { "Off" };
-                                            ui.colored_label(
-                                                if pb_active { ACCENT_BLUE } else { TEXT_MUTED },
-                                                egui::RichText::new(badge).size(11.5).strong(),
-                                            );
-                                        },
-                                    );
+                                    if bank_active {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    ACCENT_BLUE,
+                                                    egui::RichText::new("On").size(11.0).strong(),
+                                                );
+                                            },
+                                        );
+                                    }
                                 });
                                 ui.label(
-                                    egui::RichText::new("Optimized for Bank Passbook")
-                                        .size(11.5)
+                                    egui::RichText::new("Strong ink boost & 90 deg")
+                                        .size(10.5)
                                         .color(TEXT_MUTED),
                                 );
                             });
                         });
-                    });
 
-                    if pb_resp.response.interact(egui::Sense::click()).clicked() {
-                        self.settings.bank_passbook_mode = !self.settings.bank_passbook_mode;
-                        self.settings.save();
-                        if self.settings.bank_passbook_mode {
-                            self.apply_auto_adjust();
+                        if bank_resp.response.interact(egui::Sense::click()).clicked() {
+                            let next = if bank_active {
+                                DocumentPreset::None
+                            } else {
+                                DocumentPreset::BankPassbook
+                            };
+                            self.settings.document_preset = next;
+                            self.settings.save();
+                            self.apply_preset_to_current(next);
                         }
-                    }
+
+                        // Normal Doc card
+                        let normal_active = preset == DocumentPreset::NormalDoc;
+                        let normal_frame = egui::Frame::new()
+                            .fill(if normal_active {
+                                ACCENT_BLUE_TINT
+                            } else {
+                                egui::Color32::from_rgb(248, 250, 253)
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if normal_active {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(10.0)
+                            .inner_margin(8.0);
+
+                        let normal_resp = normal_frame.show(ui, |ui| {
+                            ui.set_width(half_card_w - 18.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Normal Doc")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(if normal_active {
+                                                ACCENT_BLUE
+                                            } else {
+                                                TEXT_DARK
+                                            }),
+                                    );
+                                    if normal_active {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    ACCENT_BLUE,
+                                                    egui::RichText::new("On").size(11.0).strong(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new("Gentle detail & natural tone")
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+
+                        if normal_resp
+                            .response
+                            .interact(egui::Sense::click())
+                            .clicked()
+                        {
+                            let next = if normal_active {
+                                DocumentPreset::None
+                            } else {
+                                DocumentPreset::NormalDoc
+                            };
+                            self.settings.document_preset = next;
+                            self.settings.save();
+                            self.apply_preset_to_current(next);
+                        }
+                    });
 
                     if self.settings.scan_color != ScanColorMode::Color
                         || self.settings.scan_dpi != ScanDpi::Dpi300
@@ -2580,7 +2662,7 @@ impl ScanAndPrintApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Return to Scan & Print and scan a page to see it here.",
+                                        "Return to AnyPrint and scan a page to see it here.",
                                     )
                                     .color(TEXT_MUTED),
                                 );
@@ -2830,43 +2912,39 @@ impl ScanAndPrintApp {
                             });
 
                             ui.add_space(10.0);
-                            egui::Frame::new()
-                                .fill(if self.settings.bank_passbook_mode {
-                                    ACCENT_BLUE_TINT
-                                } else {
-                                    BG_CANVAS
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    if self.settings.bank_passbook_mode {
-                                        ACCENT_BLUE
-                                    } else {
-                                        BORDER_SUBTLE
-                                    },
-                                ))
-                                .corner_radius(10.0)
-                                .inner_margin(10.0)
-                                .show(ui, |ui| {
-                                    if ui
-                                        .checkbox(
-                                            &mut self.settings.bank_passbook_mode,
-                                            egui::RichText::new(
-                                                "Automatically apply Bank Passbook enhancement after every scan",
-                                            )
-                                            .strong(),
-                                        )
-                                        .changed()
-                                    {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Auto-Enhance Filter").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 12.0) / 3.0).max(70.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for preset in [
+                                    DocumentPreset::BankPassbook,
+                                    DocumentPreset::NormalDoc,
+                                    DocumentPreset::None,
+                                ] {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.document_preset == preset,
+                                        preset.label(),
+                                        btn_w,
+                                    ) {
+                                        self.settings.document_preset = preset;
                                         self.settings.save();
                                     }
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Rotates 90 deg CW, auto-crops with margin, darkens faint dot-matrix text, and preserves stamps/photos.",
-                                        )
-                                        .size(12.0)
-                                        .color(TEXT_MUTED),
-                                    );
-                                });
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Bank Passbook boosts faint dot-matrix text & rotates 90 deg CW; Normal Doc applies gentle detailing for regular documents.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
                         });
 
                         ui.add_space(12.0);
@@ -2978,7 +3056,7 @@ impl ScanAndPrintApp {
                         }
                         ui.vertical(|ui| {
                             ui.label(
-                                egui::RichText::new("Scan & Print — Quick Guide")
+                                egui::RichText::new("AnyPrint — Quick Guide")
                                     .strong()
                                     .size(20.0)
                                     .color(TEXT_DARK),
@@ -3098,7 +3176,7 @@ impl ScanAndPrintApp {
     }
 }
 
-impl eframe::App for ScanAndPrintApp {
+impl eframe::App for AnyPrintApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         self.draw_menu_bar(ctx);

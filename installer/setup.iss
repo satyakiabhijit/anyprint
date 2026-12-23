@@ -1,8 +1,8 @@
-#define MyAppName "Scan & Print"
-#define MyAppVersion "0.1.1"
+#define MyAppName "AnyPrint"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "Abhijit Satyaki"
 #define MyAppURL "https://github.com/satyakiabhijit/anyprint"
-#define MyAppExeName "scan-and-print.exe"
+#define MyAppExeName "anyprint.exe"
 
 [Setup]
 AppId={{8F9D4E62-7C31-4B88-A51E-2C4B9E30A714}
@@ -12,12 +12,12 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\Scan & Print
-DefaultGroupName=Scan & Print
+DefaultDirName={autopf}\AnyPrint
+DefaultGroupName=AnyPrint
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=output
-OutputBaseFilename=ScanAndPrint-Setup-x64
+OutputBaseFilename=AnyPrint-Setup-x64
 SetupIconFile=..\assets\icon.ico
 Compression=lzma2
 SolidCompression=yes
