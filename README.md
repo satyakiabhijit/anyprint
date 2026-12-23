@@ -1,10 +1,22 @@
-# Scan & Print (`anyprint`)
+<p align="center">
+  <img src="assets/logo.png" alt="Scan &amp; Print Logo" width="110" />
+</p>
 
-[![CI](https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml/badge.svg)](https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml)
-[![Release](https://github.com/satyakiabhijit/anyprint/actions/workflows/release.yml/badge.svg)](https://github.com/satyakiabhijit/anyprint/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">Scan &amp; Print (<code>anyprint</code>)</h1>
 
-A fast, simple, photocopy-style Windows desktop app built in Rust for Canon USB all-in-one printers (tested on the **Canon PIXMA G2010**). Scan from the flatbed glass, preview live edits, enhance documents or bank passbooks in one click, and print multiple copies or export multi-page PDFs.
+<p align="center">
+  <a href="https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml"><img src="https://github.com/satyakiabhijit/anyprint/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/satyakiabhijit/anyprint/actions/workflows/release.yml"><img src="https://github.com/satyakiabhijit/anyprint/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  A fast, simple, photocopy-style Windows desktop app built in Rust for Canon USB all-in-one printers (tested on the <strong>Canon PIXMA G2010</strong>). Scan from the flatbed glass, preview live edits, enhance documents or bank passbooks in one click, and print multiple copies or export multi-page PDFs.
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="Scan &amp; Print Windows 11 App Screenshot" width="900" />
+</p>
 
 ---
 

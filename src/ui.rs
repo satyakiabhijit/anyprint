@@ -130,6 +130,7 @@ pub struct ScanAndPrintApp {
 
     active_view: RailView,
     recent_scans: Vec<RecentScanEntry>,
+    app_logo: Option<egui::TextureHandle>,
 
     pages: Vec<ScannedPage>,
     current_page: usize,
@@ -204,6 +205,18 @@ impl ScanAndPrintApp {
             }
         });
 
+        let app_logo = image::load_from_memory(include_bytes!("../assets/icon.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                cc.egui_ctx
+                    .load_texture("app_logo", color_img, egui::TextureOptions::LINEAR)
+            });
+
         let mut app = Self {
             settings,
             scanners: Vec::new(),
@@ -219,6 +232,7 @@ impl ScanAndPrintApp {
             saving: false,
             active_view: RailView::Workspace,
             recent_scans: Vec::new(),
+            app_logo,
             pages: Vec::new(),
             current_page: 0,
             adjust_tab: AdjustTab::Auto,
@@ -696,7 +710,7 @@ impl ScanAndPrintApp {
             .fill(BG_CARD)
             .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(14.0)
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .inner_margin(egui::Margin::symmetric(12, 8))
     }
 
     fn pill_toggle(ui: &mut egui::Ui, selected: bool, label: &str, width: f32) -> bool {
@@ -1112,6 +1126,11 @@ impl ScanAndPrintApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
+                    if let Some(logo) = &self.app_logo {
+                        ui.image((logo.id(), egui::vec2(36.0, 36.0)));
+                        ui.add_space(10.0);
+                    }
+
                     // "+" New Document button above Home (clears workspace without auto-scanning)
                     let (new_rect, new_resp) =
                         ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
@@ -2953,12 +2972,25 @@ impl ScanAndPrintApp {
                 }
                 RailView::Help => {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Scan & Print — Quick Guide")
-                                .strong()
-                                .size(20.0)
-                                .color(TEXT_DARK),
-                        );
+                        if let Some(logo) = &self.app_logo {
+                            ui.image((logo.id(), egui::vec2(44.0, 44.0)));
+                            ui.add_space(8.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Scan & Print — Quick Guide")
+                                    .strong()
+                                    .size(20.0)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Simple photocopy & document utility for Canon USB printers",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -3076,38 +3108,40 @@ impl eframe::App for ScanAndPrintApp {
         if self.active_view == RailView::Workspace {
             egui::SidePanel::right("controls_panel")
                 .resizable(false)
-                .exact_width(375.0)
+                .exact_width(392.0)
                 .frame(
                     egui::Frame::new()
                         .fill(BG_CANVAS)
-                        .inner_margin(egui::Margin::symmetric(10, 10)),
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
                 )
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if let Some(err) = &self.error_banner {
-                            egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(255, 235, 235))
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    egui::Color32::from_rgb(200, 60, 60),
-                                ))
-                                .corner_radius(10.0)
-                                .inner_margin(10.0)
-                                .show(ui, |ui| {
-                                    ui.colored_label(egui::Color32::from_rgb(160, 20, 20), err);
-                                });
-                            ui.add_space(8.0);
-                        }
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(err) = &self.error_banner {
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgb(255, 235, 235))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(200, 60, 60),
+                                    ))
+                                    .corner_radius(10.0)
+                                    .inner_margin(10.0)
+                                    .show(ui, |ui| {
+                                        ui.colored_label(egui::Color32::from_rgb(160, 20, 20), err);
+                                    });
+                                ui.add_space(8.0);
+                            }
 
-                        self.draw_devices_card(ui, ctx);
-                        ui.add_space(6.0);
-                        self.draw_scan_card(ui, ctx);
-                        ui.add_space(6.0);
-                        self.draw_adjust_card(ui);
-                        ui.add_space(6.0);
-                        self.draw_print_card(ui, ctx);
-                        ui.add_space(4.0);
-                    });
+                            self.draw_devices_card(ui, ctx);
+                            ui.add_space(4.0);
+                            self.draw_scan_card(ui, ctx);
+                            ui.add_space(4.0);
+                            self.draw_adjust_card(ui);
+                            ui.add_space(4.0);
+                            self.draw_print_card(ui, ctx);
+                            ui.add_space(2.0);
+                        });
                 });
 
             self.draw_preview_panel(ctx);
