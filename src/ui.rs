@@ -1,0 +1,3120 @@
+use crate::error::AppError;
+use crate::export::{save_pages_as_pdf, save_pages_as_png};
+use crate::printer::{
+    list_printers, pick_default_printer_index, print_pages, PrintJobRequest, PrinterDevice,
+};
+use crate::processing::{
+    apply_edits, apply_geometry, auto_crop_document, make_preview_proxy, CropRect, EditParams,
+};
+use crate::scanner::{
+    list_scanners, pick_default_scanner_index, scan_flatbed, ScanRequest, ScanResult, ScannerDevice,
+};
+use crate::settings::{
+    AppSettings, PaperSize, PrintColorMode, PrintQuality, PrintScaling, ScanColorMode, ScanDpi,
+};
+use eframe::egui;
+use image::DynamicImage;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+
+const PREVIEW_MAX_EDGE: u32 = 1000;
+
+const BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(243, 246, 251);
+const BG_CARD: egui::Color32 = egui::Color32::WHITE;
+const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(223, 229, 238);
+const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(22, 114, 230);
+const ACCENT_BLUE_TINT: egui::Color32 = egui::Color32::from_rgb(235, 243, 254);
+const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(24, 154, 76);
+const TEXT_DARK: egui::Color32 = egui::Color32::from_rgb(28, 36, 48);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(98, 108, 124);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdjustTab {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailView {
+    Workspace,
+    Recent,
+    Settings,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanTarget {
+    ReplaceDocument,
+    AppendPage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintScope {
+    AllPages,
+    CurrentPage,
+}
+
+struct ScannedPage {
+    original_image: Arc<DynamicImage>,
+    preview_proxy: Arc<DynamicImage>,
+    dpi: u32,
+    edit_params: EditParams,
+    edit_generation: u64,
+    preview_texture: Option<egui::TextureHandle>,
+    compare_texture: Option<egui::TextureHandle>,
+}
+
+struct RecentScanEntry {
+    label: String,
+    dpi: u32,
+    image: Arc<DynamicImage>,
+    thumbnail: egui::TextureHandle,
+}
+
+enum WorkerEvent {
+    DevicesDetected {
+        scanners: Result<Vec<ScannerDevice>, AppError>,
+        printers: Result<Vec<PrinterDevice>, AppError>,
+    },
+    ScanProgress {
+        progress: f32,
+        message: String,
+    },
+    ScanFinished {
+        target: ScanTarget,
+        result: Result<ScanResult, AppError>,
+    },
+    PrintProgress {
+        progress: f32,
+        message: String,
+    },
+    PrintFinished(Result<(), AppError>),
+    SaveFinished(Result<String, AppError>),
+    PreviewReady {
+        page_index: usize,
+        generation: u64,
+        edited_rgba: image::RgbaImage,
+        original_rgba: image::RgbaImage,
+    },
+}
+
+struct EditJob {
+    page_index: usize,
+    generation: u64,
+    proxy: Arc<DynamicImage>,
+    params: EditParams,
+}
+
+struct PillStyle {
+    fill: egui::Color32,
+    text_color: egui::Color32,
+    stroke: egui::Stroke,
+    height: f32,
+}
+
+pub struct ScanAndPrintApp {
+    settings: AppSettings,
+    scanners: Vec<ScannerDevice>,
+    printers: Vec<PrinterDevice>,
+    selected_scanner: Option<usize>,
+    selected_printer: Option<usize>,
+
+    detecting_devices: bool,
+    scanning: bool,
+    scan_progress: f32,
+    scan_stage_text: String,
+    printing: bool,
+    print_progress: f32,
+    saving: bool,
+
+    active_view: RailView,
+    recent_scans: Vec<RecentScanEntry>,
+
+    pages: Vec<ScannedPage>,
+    current_page: usize,
+    adjust_tab: AdjustTab,
+    processing_preview: bool,
+
+    zoom_factor: Option<f32>,
+    pan_offset: egui::Vec2,
+    crop_mode: bool,
+    crop_drag_start: Option<egui::Pos2>,
+    crop_drag_current: Option<egui::Pos2>,
+
+    show_print_dialog: bool,
+    show_print_more_options: bool,
+    print_scope: PrintScope,
+
+    status_message: String,
+    error_banner: Option<String>,
+
+    event_tx: Sender<WorkerEvent>,
+    event_rx: Receiver<WorkerEvent>,
+    edit_tx: Sender<EditJob>,
+}
+
+impl ScanAndPrintApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::light();
+        visuals.panel_fill = BG_CANVAS;
+        visuals.window_fill = BG_CARD;
+        visuals.selection.bg_fill = ACCENT_BLUE;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_BLUE);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(10);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(10);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(10);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(248, 250, 253);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let settings = AppSettings::load();
+        let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+        let (edit_tx, edit_rx) = mpsc::channel::<EditJob>();
+
+        let proc_event_tx = event_tx.clone();
+        let proc_ctx = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            while let Ok(mut job) = edit_rx.recv() {
+                while let Ok(newer) = edit_rx.try_recv() {
+                    if newer.page_index == job.page_index {
+                        job = newer;
+                    } else {
+                        // Process the previous page's job before switching to another page.
+                        let edited = apply_edits(&job.proxy, &job.params).to_rgba8();
+                        let original = apply_geometry(&job.proxy, &job.params).to_rgba8();
+                        let _ = proc_event_tx.send(WorkerEvent::PreviewReady {
+                            page_index: job.page_index,
+                            generation: job.generation,
+                            edited_rgba: edited,
+                            original_rgba: original,
+                        });
+                        job = newer;
+                    }
+                }
+                let edited = apply_edits(&job.proxy, &job.params).to_rgba8();
+                let original = apply_geometry(&job.proxy, &job.params).to_rgba8();
+                let _ = proc_event_tx.send(WorkerEvent::PreviewReady {
+                    page_index: job.page_index,
+                    generation: job.generation,
+                    edited_rgba: edited,
+                    original_rgba: original,
+                });
+                proc_ctx.request_repaint();
+            }
+        });
+
+        let mut app = Self {
+            settings,
+            scanners: Vec::new(),
+            printers: Vec::new(),
+            selected_scanner: None,
+            selected_printer: None,
+            detecting_devices: false,
+            scanning: false,
+            scan_progress: 0.0,
+            scan_stage_text: String::new(),
+            printing: false,
+            print_progress: 0.0,
+            saving: false,
+            active_view: RailView::Workspace,
+            recent_scans: Vec::new(),
+            pages: Vec::new(),
+            current_page: 0,
+            adjust_tab: AdjustTab::Auto,
+            processing_preview: false,
+            zoom_factor: None,
+            pan_offset: egui::Vec2::ZERO,
+            crop_mode: false,
+            crop_drag_start: None,
+            crop_drag_current: None,
+            show_print_dialog: false,
+            show_print_more_options: false,
+            print_scope: PrintScope::AllPages,
+            status_message: "Detecting scanner and printer...".to_owned(),
+            error_banner: None,
+            event_tx,
+            event_rx,
+            edit_tx,
+        };
+        app.refresh_devices(cc.egui_ctx.clone());
+        app
+    }
+
+    fn is_hardware_busy(&self) -> bool {
+        self.detecting_devices || self.scanning || self.printing || self.saving
+    }
+
+    fn active_page(&self) -> Option<&ScannedPage> {
+        self.pages.get(self.current_page)
+    }
+
+    fn refresh_devices(&mut self, ctx: egui::Context) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        self.detecting_devices = true;
+        self.error_banner = None;
+        self.status_message = "Detecting Canon scanner and printer...".to_owned();
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let scanners = list_scanners();
+            let printers = list_printers();
+            let _ = tx.send(WorkerEvent::DevicesDetected { scanners, printers });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_scan(&mut self, ctx: egui::Context, target: ScanTarget) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        let Some(scanner) = self.selected_scanner.and_then(|i| self.scanners.get(i)) else {
+            self.error_banner = Some(AppError::NoScannerFound.to_string());
+            return;
+        };
+
+        self.active_view = RailView::Workspace;
+        self.scanning = true;
+        self.scan_progress = 0.03;
+        self.scan_stage_text = "Connecting to scanner...".to_owned();
+        self.error_banner = None;
+        self.crop_mode = false;
+        self.status_message = "Scanning page from flatbed...".to_owned();
+
+        let req = ScanRequest {
+            scanner_id: scanner.id.clone(),
+            dpi: self.settings.scan_dpi,
+            color_mode: self.settings.scan_color,
+        };
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let result = scan_flatbed(&req, move |progress, message| {
+                let _ = tx_prog.send(WorkerEvent::ScanProgress {
+                    progress,
+                    message: message.to_owned(),
+                });
+                ctx_prog.request_repaint();
+            });
+            let _ = tx.send(WorkerEvent::ScanFinished { target, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_print_dialog(&mut self) {
+        // Always default to Grayscale (B&W) when opening the Print Page popup.
+        self.settings.print_color = PrintColorMode::BlackAndWhite;
+        self.show_print_more_options = false;
+        self.print_scope = PrintScope::AllPages;
+        self.show_print_dialog = true;
+    }
+
+    fn start_print(&mut self, ctx: egui::Context) {
+        if self.is_hardware_busy() || self.pages.is_empty() {
+            return;
+        }
+        let Some(printer) = self.selected_printer.and_then(|i| self.printers.get(i)) else {
+            self.error_banner = Some(AppError::NoPrinterFound.to_string());
+            return;
+        };
+
+        let jobs: Vec<(Arc<DynamicImage>, EditParams, u32)> = match self.print_scope {
+            PrintScope::AllPages => self
+                .pages
+                .iter()
+                .map(|p| (Arc::clone(&p.original_image), p.edit_params.clone(), p.dpi))
+                .collect(),
+            PrintScope::CurrentPage => self
+                .active_page()
+                .map(|p| vec![(Arc::clone(&p.original_image), p.edit_params.clone(), p.dpi)])
+                .unwrap_or_default(),
+        };
+        if jobs.is_empty() {
+            return;
+        }
+
+        self.printing = true;
+        self.print_progress = 0.04;
+        self.error_banner = None;
+        self.status_message = "Preparing full-resolution print...".to_owned();
+
+        let req = PrintJobRequest {
+            printer_name: printer.name.clone(),
+            copies: self.settings.print_copies.clamp(1, 99),
+            paper_size: self.settings.paper_size,
+            color_mode: self.settings.print_color,
+            quality: self.settings.print_quality,
+            scaling: self.settings.print_scaling,
+        };
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let total = jobs.len();
+            let mut rendered = Vec::with_capacity(total);
+            for (idx, (orig, params, dpi)) in jobs.into_iter().enumerate() {
+                let _ = tx.send(WorkerEvent::PrintProgress {
+                    progress: 0.04 + (idx as f32 / total as f32) * 0.12,
+                    message: format!("Processing page {} of {}...", idx + 1, total),
+                });
+                ctx.request_repaint();
+                rendered.push((apply_edits(&orig, &params), dpi));
+            }
+
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let result = print_pages(&rendered, &req, move |progress, message| {
+                let _ = tx_prog.send(WorkerEvent::PrintProgress {
+                    progress: 0.16 + progress * 0.84,
+                    message: message.to_owned(),
+                });
+                ctx_prog.request_repaint();
+            });
+            let _ = tx.send(WorkerEvent::PrintFinished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_save(&mut self, ctx: egui::Context) {
+        if self.is_hardware_busy() || self.pages.is_empty() {
+            return;
+        }
+
+        let default_name = if self.pages.len() > 1 {
+            "scanned-document.pdf"
+        } else {
+            "scanned-page.pdf"
+        };
+
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Scanned Pages")
+            .set_file_name(default_name)
+            .add_filter("PDF Document", &["pdf"])
+            .add_filter("PNG Image", &["png"])
+            .save_file()
+        else {
+            return;
+        };
+
+        self.saving = true;
+        self.error_banner = None;
+        self.status_message = "Saving full-resolution file...".to_owned();
+
+        let jobs: Vec<(Arc<DynamicImage>, EditParams, u32)> = self
+            .pages
+            .iter()
+            .map(|p| (Arc::clone(&p.original_image), p.edit_params.clone(), p.dpi))
+            .collect();
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let rendered: Vec<(DynamicImage, u32)> = jobs
+                .into_iter()
+                .map(|(orig, params, dpi)| (apply_edits(&orig, &params), dpi))
+                .collect();
+
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+
+            let res = if is_png {
+                let imgs: Vec<DynamicImage> = rendered.into_iter().map(|(img, _)| img).collect();
+                save_pages_as_png(&imgs, &path).map(|paths| {
+                    if paths.len() == 1 {
+                        format!("Saved to {}", paths[0].display())
+                    } else {
+                        format!("Saved {} PNG pages.", paths.len())
+                    }
+                })
+            } else {
+                save_pages_as_pdf(&rendered, &path)
+                    .map(|()| format!("Saved {} page(s) to {}", rendered.len(), path.display()))
+            };
+
+            let _ = tx.send(WorkerEvent::SaveFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn build_scanned_page(&self, image: Arc<DynamicImage>, dpi: u32) -> ScannedPage {
+        let proxy = Arc::new(make_preview_proxy(&image, PREVIEW_MAX_EDGE));
+        let edit_params = if self.settings.bank_passbook_mode {
+            let mut preset = EditParams::bank_passbook_preset();
+            preset.crop = auto_crop_document(&image, preset.rotation_steps);
+            preset
+        } else {
+            EditParams::default()
+        };
+
+        ScannedPage {
+            original_image: image,
+            preview_proxy: proxy,
+            dpi,
+            edit_params,
+            edit_generation: 0,
+            preview_texture: None,
+            compare_texture: None,
+        }
+    }
+
+    fn queue_preview_update(&mut self, page_index: usize) {
+        let Some(page) = self.pages.get_mut(page_index) else {
+            return;
+        };
+        page.edit_generation = page.edit_generation.wrapping_add(1);
+        self.processing_preview = true;
+        let _ = self.edit_tx.send(EditJob {
+            page_index,
+            generation: page.edit_generation,
+            proxy: Arc::clone(&page.preview_proxy),
+            params: page.edit_params.clone(),
+        });
+    }
+
+    fn apply_auto_adjust(&mut self) {
+        let idx = self.current_page;
+        let Some(page) = self.pages.get_mut(idx) else {
+            return;
+        };
+        let mut preset = EditParams::bank_passbook_preset();
+        preset.crop = auto_crop_document(&page.original_image, preset.rotation_steps);
+        page.edit_params = preset;
+        self.crop_mode = false;
+        self.queue_preview_update(idx);
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                WorkerEvent::DevicesDetected { scanners, printers } => {
+                    self.detecting_devices = false;
+
+                    let mut errors = Vec::new();
+                    match scanners {
+                        Ok(list) => {
+                            self.selected_scanner = pick_default_scanner_index(
+                                &list,
+                                self.settings.last_scanner_id.as_deref(),
+                            );
+                            if list.is_empty() {
+                                errors.push(AppError::NoScannerFound.to_string());
+                            }
+                            self.scanners = list;
+                        }
+                        Err(e) => {
+                            self.scanners.clear();
+                            self.selected_scanner = None;
+                            errors.push(e.to_string());
+                        }
+                    }
+
+                    match printers {
+                        Ok(list) => {
+                            self.selected_printer = pick_default_printer_index(
+                                &list,
+                                self.settings.last_printer_name.as_deref(),
+                            );
+                            if list.is_empty() {
+                                errors.push(AppError::NoPrinterFound.to_string());
+                            }
+                            self.printers = list;
+                        }
+                        Err(e) => {
+                            self.printers.clear();
+                            self.selected_printer = None;
+                            errors.push(e.to_string());
+                        }
+                    }
+
+                    if errors.is_empty() {
+                        self.error_banner = None;
+                        let printer_name = self
+                            .selected_printer
+                            .and_then(|i| self.printers.get(i))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Device");
+                        self.status_message = format!("Ready • {printer_name} connected");
+                    } else {
+                        self.error_banner = Some(errors.join("\n"));
+                        self.status_message = "Device check completed with warnings.".to_owned();
+                    }
+                }
+                WorkerEvent::ScanProgress { progress, message } => {
+                    self.scan_progress = progress.clamp(0.0, 1.0);
+                    self.scan_stage_text = message.clone();
+                    self.status_message = message;
+                }
+                WorkerEvent::ScanFinished { target, result } => {
+                    self.scanning = false;
+                    self.scan_progress = 0.0;
+                    self.scan_stage_text.clear();
+
+                    match result {
+                        Ok(scan) => {
+                            let w = scan.image.width();
+                            let h = scan.image.height();
+                            let dpi = scan.dpi;
+                            let orig_arc = Arc::new(scan.image);
+
+                            let thumb_img = make_preview_proxy(&orig_arc, 220).to_rgba8();
+                            let thumb_color = egui::ColorImage::from_rgba_unmultiplied(
+                                [thumb_img.width() as usize, thumb_img.height() as usize],
+                                thumb_img.as_raw(),
+                            );
+                            let thumb_tex = ctx.load_texture(
+                                format!("recent_{}", self.recent_scans.len()),
+                                thumb_color,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.recent_scans.insert(
+                                0,
+                                RecentScanEntry {
+                                    label: format!("Scan #{}", self.recent_scans.len() + 1),
+                                    dpi,
+                                    image: Arc::clone(&orig_arc),
+                                    thumbnail: thumb_tex,
+                                },
+                            );
+                            if self.recent_scans.len() > 10 {
+                                self.recent_scans.pop();
+                            }
+
+                            let new_page = self.build_scanned_page(orig_arc, dpi);
+                            match target {
+                                ScanTarget::ReplaceDocument => {
+                                    self.pages.clear();
+                                    self.pages.push(new_page);
+                                    self.current_page = 0;
+                                }
+                                ScanTarget::AppendPage => {
+                                    self.pages.push(new_page);
+                                    self.current_page = self.pages.len() - 1;
+                                }
+                            }
+
+                            self.zoom_factor = None;
+                            self.pan_offset = egui::Vec2::ZERO;
+                            self.crop_mode = false;
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Scanned Page {} ({w} × {h} px at {dpi} DPI)",
+                                self.current_page + 1
+                            );
+                            self.queue_preview_update(self.current_page);
+                        }
+                        Err(e) => {
+                            self.error_banner = Some(e.to_string());
+                            self.status_message = "Scan failed.".to_owned();
+                        }
+                    }
+                }
+                WorkerEvent::PrintProgress { progress, message } => {
+                    self.print_progress = progress.clamp(0.0, 1.0);
+                    self.status_message = message;
+                }
+                WorkerEvent::PrintFinished(result) => {
+                    self.printing = false;
+                    self.print_progress = 0.0;
+                    match result {
+                        Ok(()) => {
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Print job sent ({} {}).",
+                                self.settings.print_copies,
+                                if self.settings.print_copies == 1 {
+                                    "copy"
+                                } else {
+                                    "copies"
+                                }
+                            );
+                        }
+                        Err(e) => {
+                            self.error_banner = Some(e.to_string());
+                            self.status_message = "Print failed.".to_owned();
+                        }
+                    }
+                }
+                WorkerEvent::SaveFinished(result) => {
+                    self.saving = false;
+                    match result {
+                        Ok(msg) => {
+                            self.error_banner = None;
+                            self.status_message = msg;
+                        }
+                        Err(e) => {
+                            self.error_banner = Some(e.to_string());
+                            self.status_message = "Save failed.".to_owned();
+                        }
+                    }
+                }
+                WorkerEvent::PreviewReady {
+                    page_index,
+                    generation,
+                    edited_rgba,
+                    original_rgba,
+                } => {
+                    let Some(page) = self.pages.get_mut(page_index) else {
+                        continue;
+                    };
+                    if page_index == self.current_page && generation == page.edit_generation {
+                        self.processing_preview = false;
+                    }
+                    let edited_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [edited_rgba.width() as usize, edited_rgba.height() as usize],
+                        edited_rgba.as_raw(),
+                    );
+                    page.preview_texture = Some(ctx.load_texture(
+                        format!("scan_preview_{page_index}"),
+                        edited_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+
+                    let orig_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [
+                            original_rgba.width() as usize,
+                            original_rgba.height() as usize,
+                        ],
+                        original_rgba.as_raw(),
+                    );
+                    page.compare_texture = Some(ctx.load_texture(
+                        format!("scan_compare_{page_index}"),
+                        orig_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn card_frame() -> egui::Frame {
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+    }
+
+    fn pill_toggle(ui: &mut egui::Ui, selected: bool, label: &str, width: f32) -> bool {
+        let fill = if selected { ACCENT_BLUE } else { BG_CARD };
+        let stroke = if selected {
+            egui::Stroke::new(1.0_f32, ACCENT_BLUE)
+        } else {
+            egui::Stroke::new(1.0_f32, BORDER_SUBTLE)
+        };
+        let text_color = if selected {
+            egui::Color32::WHITE
+        } else {
+            TEXT_DARK
+        };
+        let btn = egui::Button::new(egui::RichText::new(label).color(text_color).strong())
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(16.0)
+            .min_size(egui::vec2(width, 30.0));
+        ui.add(btn).clicked()
+    }
+
+    fn pill_action_button(
+        ui: &mut egui::Ui,
+        enabled: bool,
+        label: &str,
+        style: PillStyle,
+        icon: Option<fn(&egui::Painter, egui::Rect, egui::Color32)>,
+    ) -> bool {
+        let PillStyle {
+            fill,
+            text_color,
+            stroke,
+            height,
+        } = style;
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(width, height),
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+
+        let actual_fill = if !enabled {
+            fill.gamma_multiply(0.55)
+        } else if resp.is_pointer_button_down_on() {
+            fill.gamma_multiply(0.88)
+        } else if resp.hovered() {
+            if fill == BG_CARD {
+                ACCENT_BLUE_TINT
+            } else {
+                fill.gamma_multiply(0.94)
+            }
+        } else {
+            fill
+        };
+
+        let actual_fg = if enabled {
+            text_color
+        } else {
+            text_color.gamma_multiply(0.75)
+        };
+
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same((height * 0.5) as u8),
+            actual_fill,
+        );
+        if stroke.width > 0.0 {
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::same((height * 0.5) as u8),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let font = egui::FontId::proportional(14.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font, actual_fg);
+        let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+        let total_w = icon_w + galley.size().x;
+        let start_x = rect.center().x - total_w * 0.5;
+
+        if let Some(draw_icon) = icon {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(start_x + 7.0, rect.center().y),
+                egui::vec2(16.0, 16.0),
+            );
+            draw_icon(ui.painter(), icon_rect, actual_fg);
+        }
+
+        let text_pos = egui::pos2(start_x + icon_w, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, actual_fg);
+
+        enabled && resp.clicked()
+    }
+
+    fn paint_scan_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.6_f32, fg);
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0)),
+            2.0,
+            s,
+            egui::StrokeKind::Middle,
+        );
+        painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
+    }
+
+    fn paint_download_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.6_f32, fg);
+        painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 2.5)], s);
+        painter.line_segment([c + egui::vec2(-3.5, -0.5), c + egui::vec2(0.0, 3.0)], s);
+        painter.line_segment([c + egui::vec2(3.5, -0.5), c + egui::vec2(0.0, 3.0)], s);
+        painter.line_segment([c + egui::vec2(-5.0, 5.5), c + egui::vec2(5.0, 5.5)], s);
+    }
+
+    fn paint_bank_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.5_f32, fg);
+        painter.line_segment([c + egui::vec2(-7.0, -2.0), c + egui::vec2(0.0, -6.5)], s);
+        painter.line_segment([c + egui::vec2(0.0, -6.5), c + egui::vec2(7.0, -2.0)], s);
+        painter.line_segment([c + egui::vec2(-7.0, -2.0), c + egui::vec2(7.0, -2.0)], s);
+        for dx in [-4.0_f32, 0.0, 4.0] {
+            painter.line_segment([c + egui::vec2(dx, -2.0), c + egui::vec2(dx, 4.5)], s);
+        }
+        painter.line_segment([c + egui::vec2(-7.5, 5.0), c + egui::vec2(7.5, 5.0)], s);
+    }
+
+    fn paint_printer_badge(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.7_f32, fg);
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(18.0, 10.0)),
+            2.0,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c + egui::vec2(0.0, -6.5), egui::vec2(11.0, 5.0)),
+            1.0,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(c + egui::vec2(0.0, 6.0), egui::vec2(10.0, 5.0)),
+            1.0,
+            BG_CARD,
+        );
+        painter.rect_stroke(
+            egui::Rect::from_center_size(c + egui::vec2(0.0, 6.0), egui::vec2(10.0, 5.0)),
+            1.0,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    fn paint_plus_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(2.2_f32, fg);
+        painter.line_segment([c + egui::vec2(-6.5, 0.0), c + egui::vec2(6.5, 0.0)], s);
+        painter.line_segment([c + egui::vec2(0.0, -6.5), c + egui::vec2(0.0, 6.5)], s);
+    }
+
+    fn paint_chevron_left(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(2.2_f32, fg);
+        painter.line_segment([c + egui::vec2(3.0, -6.5), c + egui::vec2(-3.5, 0.0)], s);
+        painter.line_segment([c + egui::vec2(-3.5, 0.0), c + egui::vec2(3.0, 6.5)], s);
+    }
+
+    fn paint_chevron_right(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(2.2_f32, fg);
+        painter.line_segment([c + egui::vec2(-3.0, -6.5), c + egui::vec2(3.5, 0.0)], s);
+        painter.line_segment([c + egui::vec2(3.5, 0.0), c + egui::vec2(-3.0, 6.5)], s);
+    }
+
+    fn start_new_document(&mut self) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        self.pages.clear();
+        self.current_page = 0;
+        self.zoom_factor = None;
+        self.pan_offset = egui::Vec2::ZERO;
+        self.crop_mode = false;
+        self.error_banner = None;
+        self.active_view = RailView::Workspace;
+        self.status_message =
+            "New document ready. Place Page 1 on the scanner and click Scan Page.".to_owned();
+    }
+
+    fn paint_home_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.8_f32, fg);
+        let roof = [
+            c + egui::vec2(-8.0, -1.0),
+            c + egui::vec2(0.0, -8.0),
+            c + egui::vec2(8.0, -1.0),
+        ];
+        painter.line_segment([roof[0], roof[1]], s);
+        painter.line_segment([roof[1], roof[2]], s);
+        painter.rect_stroke(
+            egui::Rect::from_min_max(c + egui::vec2(-6.0, -1.0), c + egui::vec2(6.0, 8.0)),
+            1.5,
+            s,
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    fn paint_clock_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.8_f32, fg);
+        painter.circle_stroke(c, 8.0, s);
+        painter.line_segment([c, c + egui::vec2(0.0, -4.5)], s);
+        painter.line_segment([c, c + egui::vec2(3.5, 2.0)], s);
+    }
+
+    fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.8_f32, fg);
+        painter.circle_stroke(c, 4.0, s);
+        for i in 0..6 {
+            let angle = (i as f32) * std::f32::consts::TAU / 6.0;
+            let p1 = c + egui::vec2(angle.cos() * 5.8, angle.sin() * 5.8);
+            let p2 = c + egui::vec2(angle.cos() * 8.5, angle.sin() * 8.5);
+            painter.line_segment([p1, p2], s);
+        }
+    }
+
+    fn paint_info_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.8_f32, fg);
+        painter.circle_stroke(c, 8.0, s);
+        painter.circle_filled(c + egui::vec2(0.0, -3.5), 1.2, fg);
+        painter.line_segment([c + egui::vec2(0.0, -0.5), c + egui::vec2(0.0, 4.5)], s);
+    }
+
+    fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+        let c = rect.center();
+        let s = egui::Stroke::new(1.7_f32, fg);
+        let r = 6.5_f32;
+        let steps = 14;
+        for i in 0..steps {
+            let a0 = -0.3 + (i as f32 / steps as f32) * 4.8;
+            let a1 = -0.3 + ((i + 1) as f32 / steps as f32) * 4.8;
+            painter.line_segment(
+                [
+                    c + egui::vec2(a0.cos() * r, a0.sin() * r),
+                    c + egui::vec2(a1.cos() * r, a1.sin() * r),
+                ],
+                s,
+            );
+        }
+        let tip = c + egui::vec2(r - 0.5, -1.5);
+        painter.line_segment([tip, tip + egui::vec2(-3.5, -2.5)], s);
+        painter.line_segment([tip, tip + egui::vec2(2.0, -3.5)], s);
+    }
+
+    fn draw_menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        let can_scan = !self.is_hardware_busy() && self.selected_scanner.is_some();
+                        if ui
+                            .add_enabled(can_scan, egui::Button::new("Scan New Document"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.start_scan(ctx.clone(), ScanTarget::ReplaceDocument);
+                        }
+                        if ui
+                            .add_enabled(can_scan, egui::Button::new("Add Page (Scan Next)"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.start_scan(ctx.clone(), ScanTarget::AppendPage);
+                        }
+                        let has_img = !self.pages.is_empty() && !self.is_hardware_busy();
+                        if ui
+                            .add_enabled(has_img, egui::Button::new("Print..."))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.open_print_dialog();
+                        }
+                        if ui
+                            .add_enabled(has_img, egui::Button::new("Save as PDF / PNG..."))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.start_save(ctx.clone());
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+
+                    ui.menu_button("Edit", |ui| {
+                        let has_img = self.active_page().is_some();
+                        ui.add_enabled_ui(has_img, |ui| {
+                            if ui.button("Apply Auto Adjust").clicked() {
+                                ui.close_menu();
+                                self.apply_auto_adjust();
+                            }
+                            if ui.button("Auto Crop").clicked() {
+                                ui.close_menu();
+                                let idx = self.current_page;
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    page.edit_params.crop = auto_crop_document(
+                                        &page.original_image,
+                                        page.edit_params.rotation_steps,
+                                    );
+                                    self.queue_preview_update(idx);
+                                }
+                            }
+                            if ui.button("Rotate Left 90 deg").clicked() {
+                                ui.close_menu();
+                                let idx = self.current_page;
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    page.edit_params.rotate_ccw();
+                                    self.queue_preview_update(idx);
+                                }
+                            }
+                            if ui.button("Rotate Right 90 deg").clicked() {
+                                ui.close_menu();
+                                let idx = self.current_page;
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    page.edit_params.rotate_cw();
+                                    self.queue_preview_update(idx);
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Reset Current Page").clicked() {
+                                ui.close_menu();
+                                let idx = self.current_page;
+                                if let Some(page) = self.pages.get_mut(idx) {
+                                    page.edit_params = EditParams::default();
+                                    self.queue_preview_update(idx);
+                                }
+                            }
+                        });
+                    });
+
+                    ui.menu_button("View", |ui| {
+                        if ui.button("Fit to Window").clicked() {
+                            ui.close_menu();
+                            self.zoom_factor = None;
+                            self.pan_offset = egui::Vec2::ZERO;
+                        }
+                        if ui.button("Zoom 100%").clicked() {
+                            ui.close_menu();
+                            self.zoom_factor = Some(1.0);
+                        }
+                        if ui.button("Zoom In").clicked() {
+                            ui.close_menu();
+                            let cur = self.zoom_factor.unwrap_or(1.0);
+                            self.zoom_factor = Some((cur * 1.25).clamp(0.25, 4.0));
+                        }
+                        if ui.button("Zoom Out").clicked() {
+                            ui.close_menu();
+                            let cur = self.zoom_factor.unwrap_or(1.0);
+                            self.zoom_factor = Some((cur / 1.25).clamp(0.25, 4.0));
+                        }
+                    });
+
+                    ui.menu_button("Tools", |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.is_hardware_busy(),
+                                egui::Button::new("Refresh Devices"),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.refresh_devices(ctx.clone());
+                        }
+                    });
+
+                    ui.menu_button("Help", |ui| {
+                        if ui.button("Quick Guide & About").clicked() {
+                            ui.close_menu();
+                            self.active_view = RailView::Help;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_left_rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav_rail")
+            .resizable(false)
+            .exact_width(58.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(8, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    // "+" New Document button above Home (clears workspace without auto-scanning)
+                    let (new_rect, new_resp) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                    let new_fill = if new_resp.hovered() {
+                        ACCENT_BLUE_TINT
+                    } else {
+                        egui::Color32::from_rgb(241, 245, 250)
+                    };
+                    ui.painter().rect_filled(new_rect, 12.0, new_fill);
+                    ui.painter().rect_stroke(
+                        new_rect,
+                        12.0,
+                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    Self::paint_plus_icon(ui.painter(), new_rect, ACCENT_BLUE);
+                    if new_resp
+                        .on_hover_text("New Document (Clear Pages)")
+                        .clicked()
+                    {
+                        self.start_new_document();
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    let items = [
+                        (RailView::Workspace, "Scan & Print"),
+                        (RailView::Recent, "Recent Scans"),
+                        (RailView::Settings, "Default Settings"),
+                        (RailView::Help, "Help & Tips"),
+                    ];
+
+                    for (view, tooltip) in items {
+                        let active = self.active_view == view;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                        let fill = if active {
+                            ACCENT_BLUE
+                        } else if resp.hovered() {
+                            ACCENT_BLUE_TINT
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect, 12.0, fill);
+
+                        let fg = if active {
+                            egui::Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        };
+                        match view {
+                            RailView::Workspace => Self::paint_home_icon(ui.painter(), rect, fg),
+                            RailView::Recent => Self::paint_clock_icon(ui.painter(), rect, fg),
+                            RailView::Settings => Self::paint_settings_icon(ui.painter(), rect, fg),
+                            RailView::Help => Self::paint_info_icon(ui.painter(), rect, fg),
+                        }
+
+                        if resp.on_hover_text(tooltip).clicked() {
+                            self.active_view = view;
+                        }
+                        ui.add_space(10.0);
+                    }
+                });
+            });
+    }
+
+    fn draw_devices_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (badge_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(badge_rect.center(), 17.0, ACCENT_BLUE_TINT);
+                Self::paint_printer_badge(ui.painter(), badge_rect, ACCENT_BLUE);
+
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Devices")
+                            .strong()
+                            .size(14.5)
+                            .color(TEXT_DARK),
+                    );
+                    let ready = self.selected_scanner.is_some() && self.selected_printer.is_some();
+                    ui.colored_label(
+                        if ready { ACCENT_GREEN } else { TEXT_MUTED },
+                        egui::RichText::new(if ready { "Ready" } else { "Check USB" }).size(12.0),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (ref_rect, ref_resp) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                    let bg = if ref_resp.hovered() {
+                        ACCENT_BLUE_TINT
+                    } else {
+                        egui::Color32::from_rgb(245, 247, 251)
+                    };
+                    ui.painter().circle_filled(ref_rect.center(), 15.0, bg);
+                    ui.painter().circle_stroke(
+                        ref_rect.center(),
+                        15.0,
+                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                    Self::paint_refresh_icon(ui.painter(), ref_rect, TEXT_DARK);
+                    if ref_resp
+                        .on_hover_text("Refresh Scanner & Printer")
+                        .clicked()
+                        && !self.is_hardware_busy()
+                    {
+                        self.refresh_devices(ctx.clone());
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            let scanner_text = self
+                .selected_scanner
+                .and_then(|i| self.scanners.get(i))
+                .map(ScannerDevice::display_name)
+                .unwrap_or_else(|| "No scanner found".to_owned());
+
+            egui::ComboBox::from_id_salt("scanner_combo")
+                .width(ui.available_width())
+                .selected_text(scanner_text)
+                .show_ui(ui, |ui| {
+                    for (idx, scanner) in self.scanners.iter().enumerate() {
+                        let selected = self.selected_scanner == Some(idx);
+                        if ui
+                            .selectable_label(selected, scanner.display_name())
+                            .clicked()
+                        {
+                            self.selected_scanner = Some(idx);
+                            self.settings.last_scanner_id = Some(scanner.id.clone());
+                            self.settings.save();
+                        }
+                    }
+                });
+
+            ui.add_space(5.0);
+
+            let printer_text = self
+                .selected_printer
+                .and_then(|i| self.printers.get(i))
+                .map(|p| format!("{} ({})", p.name, p.status_label()))
+                .unwrap_or_else(|| "No printer found".to_owned());
+
+            egui::ComboBox::from_id_salt("printer_combo")
+                .width(ui.available_width())
+                .selected_text(printer_text)
+                .show_ui(ui, |ui| {
+                    for (idx, printer) in self.printers.iter().enumerate() {
+                        let selected = self.selected_printer == Some(idx);
+                        let label = format!("{} ({})", printer.name, printer.status_label());
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.selected_printer = Some(idx);
+                            self.settings.last_printer_name = Some(printer.name.clone());
+                            self.settings.save();
+                        }
+                    }
+                });
+        });
+    }
+
+    fn draw_scan_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::card_frame().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Scan Settings")
+                    .strong()
+                    .size(14.5)
+                    .color(TEXT_DARK),
+            );
+            ui.add_space(6.0);
+
+            let label_w = 46.0;
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [label_w, 28.0],
+                    egui::Label::new(egui::RichText::new("DPI").color(TEXT_MUTED)),
+                );
+                let seg_w = ((ui.available_width() - 8.0) / 3.0).max(52.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (dpi, label) in [
+                    (ScanDpi::Dpi150, "150"),
+                    (ScanDpi::Dpi300, "300"),
+                    (ScanDpi::Dpi600, "600"),
+                ] {
+                    if Self::pill_toggle(ui, self.settings.scan_dpi == dpi, label, seg_w) {
+                        self.settings.scan_dpi = dpi;
+                        self.settings.save();
+                    }
+                }
+            });
+
+            ui.add_space(5.0);
+
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [label_w, 28.0],
+                    egui::Label::new(egui::RichText::new("Mode").color(TEXT_MUTED)),
+                );
+                let half_w = ((ui.available_width() - 4.0) / 2.0).max(70.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for mode in [ScanColorMode::Color, ScanColorMode::Grayscale] {
+                    if Self::pill_toggle(ui, self.settings.scan_color == mode, mode.label(), half_w)
+                    {
+                        self.settings.scan_color = mode;
+                        self.settings.save();
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            let can_scan = !self.is_hardware_busy() && self.selected_scanner.is_some();
+            let (scan_label, target) = if self.pages.is_empty() {
+                (
+                    if self.scanning {
+                        "Scanning..."
+                    } else {
+                        "Scan Page"
+                    },
+                    ScanTarget::ReplaceDocument,
+                )
+            } else {
+                (
+                    if self.scanning {
+                        "Scanning..."
+                    } else {
+                        "+ Add Page (Scan Next)"
+                    },
+                    ScanTarget::AppendPage,
+                )
+            };
+
+            if Self::pill_action_button(
+                ui,
+                can_scan,
+                scan_label,
+                PillStyle {
+                    fill: ACCENT_BLUE,
+                    text_color: egui::Color32::WHITE,
+                    stroke: egui::Stroke::NONE,
+                    height: 38.0,
+                },
+                Some(Self::paint_scan_icon),
+            ) {
+                self.start_scan(ctx.clone(), target);
+            }
+        });
+    }
+
+    fn draw_sliders_grid(ui: &mut egui::Ui, params: &mut EditParams) -> bool {
+        let mut changed = false;
+        let slider_w = (ui.available_width() - 160.0).max(105.0);
+        ui.spacing_mut().slider_width = slider_w;
+
+        let mut row_slider = |label: &str,
+                              val: &mut f32,
+                              range: std::ops::RangeInclusive<f32>,
+                              scale: f32| {
+            let mut pct = (*val * scale).round();
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [102.0, 20.0],
+                    egui::Label::new(egui::RichText::new(label).size(12.5).color(TEXT_DARK)),
+                );
+                if ui
+                    .add(egui::Slider::new(&mut pct, range).show_value(false))
+                    .changed()
+                {
+                    *val = pct / scale;
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = format!("{:.0}", pct);
+                    ui.add_sized(
+                        [36.0, 20.0],
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(TEXT_MUTED)),
+                    );
+                });
+            });
+        };
+
+        row_slider("Brightness", &mut params.brightness, -100.0..=100.0, 100.0);
+        row_slider("Contrast", &mut params.contrast, -100.0..=100.0, 100.0);
+        row_slider("Black Point", &mut params.black_point, 0.0..=100.0, 100.0);
+        row_slider("Highlights", &mut params.highlights, 0.0..=100.0, 100.0);
+        row_slider("Sharpness", &mut params.sharpness, 0.0..=200.0, 100.0);
+        row_slider(
+            "Colour Depth",
+            &mut params.color_intensity,
+            0.0..=200.0,
+            100.0,
+        );
+        row_slider("Warmth", &mut params.warmth, -100.0..=100.0, 100.0);
+
+        changed
+    }
+
+    fn draw_adjust_card(&mut self, ui: &mut egui::Ui) {
+        Self::card_frame().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Adjust Page")
+                    .strong()
+                    .size(14.5)
+                    .color(TEXT_DARK),
+            );
+            ui.add_space(6.0);
+
+            let half_w = (ui.available_width() - 4.0) / 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if Self::pill_toggle(ui, self.adjust_tab == AdjustTab::Auto, "Auto", half_w) {
+                    self.adjust_tab = AdjustTab::Auto;
+                }
+                if Self::pill_toggle(ui, self.adjust_tab == AdjustTab::Manual, "Manual", half_w) {
+                    self.adjust_tab = AdjustTab::Manual;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            let has_image = self.active_page().is_some();
+            let idx = self.current_page;
+            let mut changed = false;
+
+            match self.adjust_tab {
+                AdjustTab::Auto => {
+                    let pb_active = self.settings.bank_passbook_mode;
+                    let pb_frame = egui::Frame::new()
+                        .fill(if pb_active {
+                            ACCENT_BLUE_TINT
+                        } else {
+                            egui::Color32::from_rgb(248, 250, 253)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if pb_active {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(12.0)
+                        .inner_margin(9.0);
+
+                    let pb_resp = pb_frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(icon_rect.center(), 14.0, BG_CARD);
+                            Self::paint_bank_icon(ui.painter(), icon_rect, ACCENT_BLUE);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Bank Passbook")
+                                            .strong()
+                                            .size(13.0)
+                                            .color(TEXT_DARK),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let badge = if pb_active { "Active" } else { "Off" };
+                                            ui.colored_label(
+                                                if pb_active { ACCENT_BLUE } else { TEXT_MUTED },
+                                                egui::RichText::new(badge).size(11.5).strong(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new("Optimized for Bank Passbook")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    });
+
+                    if pb_resp.response.interact(egui::Sense::click()).clicked() {
+                        self.settings.bank_passbook_mode = !self.settings.bank_passbook_mode;
+                        self.settings.save();
+                        if self.settings.bank_passbook_mode {
+                            self.apply_auto_adjust();
+                        }
+                    }
+
+                    if self.settings.scan_color != ScanColorMode::Color
+                        || self.settings.scan_dpi != ScanDpi::Dpi300
+                    {
+                        ui.add_space(5.0);
+                        if Self::pill_action_button(
+                            ui,
+                            true,
+                            "Use Colour + 300 DPI (Best for Stamps)",
+                            PillStyle {
+                                fill: ACCENT_BLUE_TINT,
+                                text_color: ACCENT_BLUE,
+                                stroke: egui::Stroke::new(
+                                    1.0_f32,
+                                    ACCENT_BLUE.gamma_multiply(0.35),
+                                ),
+                                height: 26.0,
+                            },
+                            None,
+                        ) {
+                            self.settings.scan_color = ScanColorMode::Color;
+                            self.settings.scan_dpi = ScanDpi::Dpi300;
+                            self.settings.save();
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let btn_w = (ui.available_width() - 6.0) / 2.0;
+                        let apply_btn = egui::Button::new(
+                            egui::RichText::new("Auto Adjust")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(16.0)
+                        .min_size(egui::vec2(btn_w, 30.0));
+                        if ui.add_enabled(has_image, apply_btn).clicked() {
+                            self.apply_auto_adjust();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_image,
+                                egui::Button::new("Auto Crop")
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(btn_w, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(page) = self.pages.get_mut(idx) {
+                                page.edit_params.crop = auto_crop_document(
+                                    &page.original_image,
+                                    page.edit_params.rotation_steps,
+                                );
+                                self.crop_mode = false;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    if Self::pill_action_button(
+                        ui,
+                        has_image,
+                        "Reset to Original",
+                        PillStyle {
+                            fill: BG_CARD,
+                            text_color: TEXT_DARK,
+                            stroke: egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            height: 28.0,
+                        },
+                        None,
+                    ) {
+                        if let Some(page) = self.pages.get_mut(idx) {
+                            page.edit_params = EditParams::default();
+                            self.zoom_factor = None;
+                            self.pan_offset = egui::Vec2::ZERO;
+                            self.crop_mode = false;
+                            changed = true;
+                        }
+                    }
+                }
+                AdjustTab::Manual => {
+                    if let Some(page) = self.pages.get_mut(idx) {
+                        ui.add_enabled_ui(true, |ui| {
+                            let enhance_btn = egui::Button::new(
+                                egui::RichText::new(if page.edit_params.enhance_document {
+                                    "Enhance Document (On)"
+                                } else {
+                                    "Enhance Document"
+                                })
+                                .strong()
+                                .color(
+                                    if page.edit_params.enhance_document {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        ACCENT_GREEN
+                                    },
+                                ),
+                            )
+                            .fill(if page.edit_params.enhance_document {
+                                ACCENT_GREEN
+                            } else {
+                                egui::Color32::from_rgb(232, 245, 236)
+                            })
+                            .corner_radius(16.0)
+                            .min_size(egui::vec2(ui.available_width(), 30.0));
+
+                            if ui.add(enhance_btn).clicked() {
+                                page.edit_params.enhance_document =
+                                    !page.edit_params.enhance_document;
+                                changed = true;
+                            }
+
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Rotate L").clicked() {
+                                    page.edit_params.rotate_ccw();
+                                    changed = true;
+                                }
+                                if ui.button("Rotate R").clicked() {
+                                    page.edit_params.rotate_cw();
+                                    changed = true;
+                                }
+                                let crop_btn = egui::Button::new(if self.crop_mode {
+                                    "Cancel Crop"
+                                } else {
+                                    "Crop"
+                                })
+                                .selected(self.crop_mode);
+                                if ui.add(crop_btn).clicked() {
+                                    self.crop_mode = !self.crop_mode;
+                                    self.crop_drag_start = None;
+                                    self.crop_drag_current = None;
+                                }
+                                if ui.button("Reset").clicked() {
+                                    page.edit_params = EditParams::default();
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                    self.crop_mode = false;
+                                    changed = true;
+                                }
+                            });
+
+                            if !page.edit_params.crop.is_full() && ui.button("Clear Crop").clicked()
+                            {
+                                page.edit_params.crop = CropRect::default();
+                                changed = true;
+                            }
+
+                            ui.add_space(5.0);
+                            if Self::draw_sliders_grid(ui, &mut page.edit_params) {
+                                changed = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Scan a page first to adjust sliders.")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                }
+            }
+
+            if changed {
+                self.queue_preview_update(idx);
+            }
+        });
+    }
+
+    fn draw_print_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let has_image = !self.pages.is_empty();
+        let can_print = has_image && !self.is_hardware_busy() && self.selected_printer.is_some();
+
+        Self::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Print")
+                        .strong()
+                        .size(14.5)
+                        .color(TEXT_DARK),
+                );
+                if self.pages.len() > 1 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} pages ready", self.pages.len()))
+                                .size(12.0)
+                                .color(ACCENT_BLUE),
+                        );
+                    });
+                }
+            });
+            ui.add_space(6.0);
+
+            let print_label = if self.printing {
+                "Printing..."
+            } else if self.pages.len() > 1 {
+                "Print Pages..."
+            } else {
+                "Print"
+            };
+            if Self::pill_action_button(
+                ui,
+                can_print,
+                print_label,
+                PillStyle {
+                    fill: ACCENT_GREEN,
+                    text_color: egui::Color32::WHITE,
+                    stroke: egui::Stroke::NONE,
+                    height: 38.0,
+                },
+                Some(Self::paint_printer_badge),
+            ) {
+                self.open_print_dialog();
+            }
+
+            ui.add_space(6.0);
+            let save_label = if self.saving {
+                "Saving..."
+            } else if self.pages.len() > 1 {
+                "Save All as PDF / PNG"
+            } else {
+                "Save as PDF / PNG"
+            };
+            if Self::pill_action_button(
+                ui,
+                has_image && !self.is_hardware_busy(),
+                save_label,
+                PillStyle {
+                    fill: BG_CARD,
+                    text_color: TEXT_DARK,
+                    stroke: egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    height: 32.0,
+                },
+                Some(Self::paint_download_icon),
+            ) {
+                self.start_save(ctx.clone());
+            }
+        });
+    }
+
+    fn draw_popups(&mut self, ctx: &egui::Context) {
+        // 1. Live Scan Progress Modal Popup
+        if self.scanning {
+            egui::Area::new(egui::Id::new("scan_modal_backdrop"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 65),
+                    );
+                    ui.allocate_rect(screen, egui::Sense::click());
+                });
+
+            let scanner_name = self
+                .selected_scanner
+                .and_then(|i| self.scanners.get(i))
+                .map(ScannerDevice::display_name)
+                .unwrap_or_else(|| "Canon Scanner".to_owned());
+
+            egui::Window::new("Scanning Page")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CARD)
+                        .corner_radius(16.0)
+                        .inner_margin(20.0),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Scanning from {scanner_name}"))
+                                    .strong()
+                                    .size(14.5)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(&self.scan_stage_text)
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::ProgressBar::new(self.scan_progress)
+                            .desired_width(ui.available_width())
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Keep the scanner lid closed until the page finishes.")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            return;
+        }
+
+        // 2. Print Page Modal Popup
+        if !self.show_print_dialog {
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("print_modal_backdrop"))
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(15, 23, 42, 55),
+                );
+                ui.allocate_rect(screen, egui::Sense::click());
+            });
+
+        let mut open = self.show_print_dialog;
+        let mut trigger_print = false;
+        let mut close_dialog = false;
+
+        egui::Window::new("Print Page")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(BG_CARD)
+                    .corner_radius(16.0)
+                    .inner_margin(18.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Copies").strong().color(TEXT_DARK));
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new("-")
+                                .corner_radius(14.0)
+                                .min_size(egui::vec2(28.0, 28.0)),
+                        )
+                        .clicked()
+                        && self.settings.print_copies > 1
+                    {
+                        self.settings.print_copies -= 1;
+                        self.settings.save();
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.settings.print_copies)
+                                .range(1..=99)
+                                .speed(0.2),
+                        )
+                        .changed()
+                    {
+                        self.settings.print_copies = self.settings.print_copies.clamp(1, 99);
+                        self.settings.save();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("+")
+                                .corner_radius(14.0)
+                                .min_size(egui::vec2(28.0, 28.0)),
+                        )
+                        .clicked()
+                        && self.settings.print_copies < 99
+                    {
+                        self.settings.print_copies += 1;
+                        self.settings.save();
+                    }
+                    ui.label(egui::RichText::new("(1 - 99)").color(TEXT_MUTED));
+                });
+
+                if self.pages.len() > 1 {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Pages").strong().color(TEXT_DARK));
+                    ui.add_space(4.0);
+                    let half_w = (ui.available_width() - 8.0) * 0.5;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if Self::pill_toggle(
+                            ui,
+                            self.print_scope == PrintScope::AllPages,
+                            &format!("All Pages ({})", self.pages.len()),
+                            half_w,
+                        ) {
+                            self.print_scope = PrintScope::AllPages;
+                        }
+                        if Self::pill_toggle(
+                            ui,
+                            self.print_scope == PrintScope::CurrentPage,
+                            &format!("Page {} Only", self.current_page + 1),
+                            half_w,
+                        ) {
+                            self.print_scope = PrintScope::CurrentPage;
+                        }
+                    });
+                }
+
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Colour Type").strong().color(TEXT_DARK));
+                ui.add_space(6.0);
+
+                let half_w = (ui.available_width() - 8.0) * 0.5;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if Self::pill_toggle(
+                        ui,
+                        self.settings.print_color == PrintColorMode::BlackAndWhite,
+                        "Grayscale (B&W)",
+                        half_w,
+                    ) {
+                        self.settings.print_color = PrintColorMode::BlackAndWhite;
+                        self.settings.save();
+                    }
+                    if Self::pill_toggle(
+                        ui,
+                        self.settings.print_color == PrintColorMode::Color,
+                        "Colour",
+                        half_w,
+                    ) {
+                        self.settings.print_color = PrintColorMode::Color;
+                        self.settings.save();
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                let more_label = if self.show_print_more_options {
+                    "v More Options"
+                } else {
+                    "> More Options"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(more_label)
+                            .fill(egui::Color32::from_rgb(241, 245, 249))
+                            .corner_radius(14.0)
+                            .min_size(egui::vec2(ui.available_width(), 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.show_print_more_options = !self.show_print_more_options;
+                }
+
+                if self.show_print_more_options {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(BG_CANVAS)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Paper:");
+                                for paper in [PaperSize::A4, PaperSize::Letter] {
+                                    if ui
+                                        .radio_value(
+                                            &mut self.settings.paper_size,
+                                            paper,
+                                            paper.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Quality:");
+                                for q in [
+                                    PrintQuality::Draft,
+                                    PrintQuality::Normal,
+                                    PrintQuality::High,
+                                ] {
+                                    if ui
+                                        .radio_value(&mut self.settings.print_quality, q, q.label())
+                                        .changed()
+                                    {
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Size:");
+                                for s in [PrintScaling::FitToPage, PrintScaling::ActualSize] {
+                                    if ui
+                                        .radio_value(&mut self.settings.print_scaling, s, s.label())
+                                        .changed()
+                                    {
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    let btn_w = (ui.available_width() - 8.0) * 0.5;
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Cancel").strong())
+                                .fill(egui::Color32::from_rgb(230, 234, 242))
+                                .corner_radius(18.0)
+                                .min_size(egui::vec2(btn_w, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        close_dialog = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Print Now")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(18.0)
+                            .min_size(egui::vec2(btn_w, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        trigger_print = true;
+                        close_dialog = true;
+                    }
+                });
+            });
+
+        if !open || close_dialog {
+            self.show_print_dialog = false;
+        }
+        if trigger_print {
+            self.start_print(ctx.clone());
+        }
+    }
+
+    fn draw_preview_panel(&mut self, ctx: &egui::Context) {
+        let holding_compare: bool = ctx
+            .data(|d| d.get_temp(egui::Id::new("holding_compare")))
+            .unwrap_or(false);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                // Floating top pill toolbar (compact centered width)
+                ui.add_space(6.0);
+                let top_pill_w = 290.0_f32.min(ui.available_width() - 24.0);
+                let top_side_pad = ((ui.available_width() - top_pill_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(top_side_pad);
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(18.0)
+                        .inner_margin(egui::Margin::symmetric(14, 4))
+                        .show(ui, |ui| {
+                            ui.set_height(24.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Fit").frame(false)).clicked() {
+                                    self.zoom_factor = None;
+                                    self.pan_offset = egui::Vec2::ZERO;
+                                }
+                                ui.separator();
+                                if ui.add(egui::Button::new("-").frame(false)).clicked() {
+                                    let cur = self.zoom_factor.unwrap_or(1.0);
+                                    self.zoom_factor = Some((cur / 1.25).clamp(0.25, 4.0));
+                                }
+                                let zoom_pct = match self.zoom_factor {
+                                    None => "100%".to_owned(),
+                                    Some(z) => format!("{}%", (z * 100.0).round() as i32),
+                                };
+                                if ui
+                                    .add(egui::Button::new(zoom_pct).frame(false))
+                                    .on_hover_text("Reset to 100%")
+                                    .clicked()
+                                {
+                                    self.zoom_factor = Some(1.0);
+                                }
+                                if ui.add(egui::Button::new("+").frame(false)).clicked() {
+                                    let cur = self.zoom_factor.unwrap_or(1.0);
+                                    self.zoom_factor = Some((cur * 1.25).clamp(0.25, 4.0));
+                                }
+                                ui.separator();
+                                let compare_btn = ui.add(egui::Button::new("Compare").frame(false));
+                                ui.data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new("holding_compare"),
+                                        compare_btn.is_pointer_button_down_on(),
+                                    );
+                                });
+                            });
+                        });
+                });
+
+                if holding_compare {
+                    ui.vertical_centered(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(180, 90, 0),
+                            "Showing Original Scan",
+                        );
+                    });
+                } else if self.crop_mode {
+                    ui.vertical_centered(|ui| {
+                        ui.colored_label(ACCENT_BLUE, "Drag on the page to crop");
+                    });
+                }
+
+                let active_tex_id = self.active_page().and_then(|page| {
+                    if holding_compare {
+                        page.compare_texture
+                            .as_ref()
+                            .or(page.preview_texture.as_ref())
+                    } else {
+                        page.preview_texture.as_ref()
+                    }
+                    .map(|t| (t.id(), t.size_vec2()))
+                });
+
+                let full_avail = ui.available_rect_before_wrap();
+                let canvas_rect = egui::Rect::from_min_max(
+                    full_avail.min,
+                    egui::pos2(
+                        full_avail.max.x,
+                        (full_avail.max.y - 44.0).max(full_avail.min.y + 40.0),
+                    ),
+                );
+
+                if let Some((tex_id, tex_size)) = active_tex_id {
+                    let side_pad = if self.pages.len() > 1 { 116.0 } else { 36.0 };
+                    let fit_scale = ((canvas_rect.width() - side_pad) / tex_size.x)
+                        .min((canvas_rect.height() - 28.0) / tex_size.y)
+                        .max(0.05);
+                    let scale = match self.zoom_factor {
+                        None => fit_scale,
+                        Some(z) => fit_scale * z,
+                    };
+                    let display_size = tex_size * scale;
+
+                    let center = canvas_rect.center() + self.pan_offset;
+                    let img_rect = egui::Rect::from_center_size(center, display_size);
+
+                    let shadow_rect = img_rect.expand(7.0).translate(egui::vec2(0.0, 4.0));
+                    ui.painter().rect_filled(
+                        shadow_rect,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 20),
+                    );
+                    ui.painter()
+                        .rect_filled(img_rect.expand(4.0), 3.0, egui::Color32::WHITE);
+                    ui.painter().rect_stroke(
+                        img_rect.expand(4.0),
+                        3.0,
+                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        egui::StrokeKind::Outside,
+                    );
+
+                    ui.painter().image(
+                        tex_id,
+                        img_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+
+                    let resp = ui.allocate_rect(canvas_rect, egui::Sense::drag());
+                    if self.crop_mode {
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let clamped = img_rect.clamp(pos);
+                                self.crop_drag_start = Some(clamped);
+                                self.crop_drag_current = Some(clamped);
+                            }
+                        } else if resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                self.crop_drag_current = Some(img_rect.clamp(pos));
+                            }
+                        } else if resp.drag_stopped() {
+                            if let (Some(start), Some(end)) =
+                                (self.crop_drag_start.take(), self.crop_drag_current.take())
+                            {
+                                let sel = egui::Rect::from_two_pos(start, end);
+                                if sel.width() > 12.0 && sel.height() > 12.0 {
+                                    let norm_l = (sel.left() - img_rect.left()) / img_rect.width();
+                                    let norm_t = (sel.top() - img_rect.top()) / img_rect.height();
+                                    let norm_r = (sel.right() - img_rect.left()) / img_rect.width();
+                                    let norm_b =
+                                        (sel.bottom() - img_rect.top()) / img_rect.height();
+
+                                    let idx = self.current_page;
+                                    if let Some(page) = self.pages.get_mut(idx) {
+                                        let cur = page.edit_params.crop;
+                                        let cw = cur.right - cur.left;
+                                        let ch = cur.bottom - cur.top;
+                                        page.edit_params.crop = CropRect {
+                                            left: cur.left + norm_l * cw,
+                                            top: cur.top + norm_t * ch,
+                                            right: cur.left + norm_r * cw,
+                                            bottom: cur.top + norm_b * ch,
+                                        }
+                                        .sanitized();
+                                        self.crop_mode = false;
+                                        self.queue_preview_update(idx);
+                                    }
+                                }
+                            }
+                        }
+
+                        if let (Some(start), Some(end)) =
+                            (self.crop_drag_start, self.crop_drag_current)
+                        {
+                            let sel = egui::Rect::from_two_pos(start, end);
+                            ui.painter().rect_filled(
+                                sel,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(22, 114, 230, 45),
+                            );
+                            ui.painter().rect_stroke(
+                                sel,
+                                0.0,
+                                egui::Stroke::new(2.0_f32, ACCENT_BLUE),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    } else {
+                        if resp.dragged() && self.zoom_factor.is_some() {
+                            self.pan_offset += resp.drag_delta();
+                        }
+                        if resp.hovered() {
+                            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll.abs() > 0.5 {
+                                let cur = self.zoom_factor.unwrap_or(1.0);
+                                let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                                self.zoom_factor = Some((cur * factor).clamp(0.25, 4.0));
+                            }
+                        }
+                    }
+
+                    // Left / Right side page-turn buttons when multiple pages are present
+                    if self.pages.len() > 1 {
+                        let btn_size = egui::vec2(42.0, 42.0);
+                        let cy = canvas_rect.center().y;
+
+                        // Previous page button (left side)
+                        let can_prev = self.current_page > 0;
+                        let prev_rect = egui::Rect::from_center_size(
+                            egui::pos2(canvas_rect.left() + 28.0, cy),
+                            btn_size,
+                        );
+                        let prev_resp = ui.interact(
+                            prev_rect,
+                            egui::Id::new("page_prev_side_btn"),
+                            if can_prev {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
+                        );
+                        let prev_fill = if !can_prev {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                        } else if prev_resp.hovered() {
+                            ACCENT_BLUE_TINT
+                        } else {
+                            BG_CARD
+                        };
+                        ui.painter()
+                            .circle_filled(prev_rect.center(), 21.0, prev_fill);
+                        ui.painter().circle_stroke(
+                            prev_rect.center(),
+                            21.0,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if can_prev && prev_resp.hovered() {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ),
+                        );
+                        Self::paint_chevron_left(
+                            ui.painter(),
+                            prev_rect,
+                            if can_prev {
+                                TEXT_DARK
+                            } else {
+                                TEXT_MUTED.gamma_multiply(0.45)
+                            },
+                        );
+                        if can_prev && prev_resp.on_hover_text("Previous Page").clicked() {
+                            self.current_page -= 1;
+                            self.crop_mode = false;
+                        }
+
+                        // Next page button (right side)
+                        let can_next = self.current_page + 1 < self.pages.len();
+                        let next_rect = egui::Rect::from_center_size(
+                            egui::pos2(canvas_rect.right() - 28.0, cy),
+                            btn_size,
+                        );
+                        let next_resp = ui.interact(
+                            next_rect,
+                            egui::Id::new("page_next_side_btn"),
+                            if can_next {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
+                        );
+                        let next_fill = if !can_next {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                        } else if next_resp.hovered() {
+                            ACCENT_BLUE_TINT
+                        } else {
+                            BG_CARD
+                        };
+                        ui.painter()
+                            .circle_filled(next_rect.center(), 21.0, next_fill);
+                        ui.painter().circle_stroke(
+                            next_rect.center(),
+                            21.0,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if can_next && next_resp.hovered() {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ),
+                        );
+                        Self::paint_chevron_right(
+                            ui.painter(),
+                            next_rect,
+                            if can_next {
+                                TEXT_DARK
+                            } else {
+                                TEXT_MUTED.gamma_multiply(0.45)
+                            },
+                        );
+                        if can_next && next_resp.on_hover_text("Next Page").clicked() {
+                            self.current_page += 1;
+                            self.crop_mode = false;
+                        }
+                    }
+                } else {
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(canvas_rect.height() * 0.30);
+                                ui.heading("Place a document on the scanner glass");
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Default: 600 DPI • Grayscale • Bank Passbook Auto-Enhance",
+                                    )
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.label("Click \"Scan Page\" on the right to preview it here.");
+                            });
+                        });
+                    });
+                }
+
+                // Bottom floating multi-page navigation + metadata pill
+                let pill_rect = egui::Rect::from_min_max(
+                    egui::pos2(full_avail.min.x, canvas_rect.max.y + 4.0),
+                    full_avail.max,
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
+                    let dpi_val = self
+                        .active_page()
+                        .map(|p| p.dpi)
+                        .unwrap_or_else(|| self.settings.scan_dpi.as_u32());
+                    let total_pages = self.pages.len().max(1);
+                    let cur_num = if self.pages.is_empty() {
+                        1
+                    } else {
+                        self.current_page + 1
+                    };
+                    let info_text = format!(
+                        "Page {cur_num} of {total_pages}  •  {dpi_val} DPI  •  {}  •  {}",
+                        self.settings.paper_size.label(),
+                        self.settings.scan_color.label()
+                    );
+                    let extra_w = if self.pages.len() > 1 {
+                        145.0
+                    } else if !self.pages.is_empty() {
+                        75.0
+                    } else {
+                        0.0
+                    };
+                    let est_w = (info_text.len() as f32 * 6.5 + 32.0 + extra_w)
+                        .min(ui.available_width() - 24.0);
+                    let side_pad = ((ui.available_width() - est_w) * 0.5).max(0.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_pad);
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(16.0)
+                            .inner_margin(egui::Margin::symmetric(14, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if self.pages.len() > 1
+                                        && ui
+                                            .add_enabled(
+                                                self.current_page > 0,
+                                                egui::Button::new("<").frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.current_page -= 1;
+                                        self.crop_mode = false;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&info_text)
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    if self.pages.len() > 1
+                                        && ui
+                                            .add_enabled(
+                                                self.current_page + 1 < self.pages.len(),
+                                                egui::Button::new(">").frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.current_page += 1;
+                                        self.crop_mode = false;
+                                    }
+                                    if !self.pages.is_empty() {
+                                        ui.separator();
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Remove").size(11.5).color(
+                                                        egui::Color32::from_rgb(185, 45, 45),
+                                                    ),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.pages.remove(self.current_page);
+                                            if self.current_page >= self.pages.len()
+                                                && !self.pages.is_empty()
+                                            {
+                                                self.current_page = self.pages.len() - 1;
+                                            }
+                                            self.crop_mode = false;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
+            });
+    }
+
+    fn draw_secondary_view(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(28, 22)),
+            )
+            .show(ctx, |ui| match self.active_view {
+                RailView::Recent => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Recent Scans")
+                                    .strong()
+                                    .size(20.0)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Click any scan from this session to reopen or append it as a new page.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Back to Workspace")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(ACCENT_BLUE)
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(140.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.active_view = RailView::Workspace;
+                            }
+                            if !self.recent_scans.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new("Clear History")
+                                            .corner_radius(16.0)
+                                            .min_size(egui::vec2(110.0, 32.0)),
+                                    )
+                                    .clicked()
+                            {
+                                self.recent_scans.clear();
+                            }
+                        });
+                    });
+
+                    ui.add_space(16.0);
+
+                    if self.recent_scans.is_empty() {
+                        Self::card_frame().show(ui, |ui| {
+                            ui.set_min_width(420.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(24.0);
+                                ui.label(
+                                    egui::RichText::new("No scans yet in this session")
+                                        .strong()
+                                        .size(15.0)
+                                        .color(TEXT_DARK),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Return to Scan & Print and scan a page to see it here.",
+                                    )
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(24.0);
+                            });
+                        });
+                    } else {
+                        let card_w = 220.0_f32;
+                        let cols = ((ui.available_width() + 14.0) / (card_w + 14.0))
+                            .floor()
+                            .max(1.0) as usize;
+                        let mut picked: Option<(Arc<DynamicImage>, u32, ScanTarget)> = None;
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Grid::new("recent_scans_grid")
+                                .spacing([14.0, 14.0])
+                                .show(ui, |ui| {
+                                    for (idx, entry) in self.recent_scans.iter().enumerate() {
+                                        Self::card_frame().show(ui, |ui| {
+                                            ui.set_width(card_w - 24.0);
+                                            ui.vertical(|ui| {
+                                                // Centered thumbnail box of uniform height
+                                                let thumb_box_h = 150.0_f32;
+                                                let (box_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(ui.available_width(), thumb_box_h),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    box_rect,
+                                                    8.0,
+                                                    BG_CANVAS,
+                                                );
+                                                let tex_size = entry.thumbnail.size_vec2();
+                                                let scale = ((box_rect.width() - 16.0) / tex_size.x)
+                                                    .min((box_rect.height() - 16.0) / tex_size.y)
+                                                    .max(0.05);
+                                                let img_size = tex_size * scale;
+                                                let img_rect = egui::Rect::from_center_size(
+                                                    box_rect.center(),
+                                                    img_size,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    img_rect.expand(2.0),
+                                                    2.0,
+                                                    egui::Color32::WHITE,
+                                                );
+                                                ui.painter().image(
+                                                    entry.thumbnail.id(),
+                                                    img_rect,
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    egui::Color32::WHITE,
+                                                );
+
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    egui::RichText::new(&entry.label)
+                                                        .strong()
+                                                        .size(14.0)
+                                                        .color(TEXT_DARK),
+                                                );
+                                                let dims = format!(
+                                                    "{} × {} px  •  {} DPI",
+                                                    entry.image.width(),
+                                                    entry.image.height(),
+                                                    entry.dpi
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(dims)
+                                                        .size(12.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.add_space(8.0);
+
+                                                if Self::pill_action_button(
+                                                    ui,
+                                                    true,
+                                                    "Open as Page",
+                                                    PillStyle {
+                                                        fill: ACCENT_BLUE,
+                                                        text_color: egui::Color32::WHITE,
+                                                        stroke: egui::Stroke::NONE,
+                                                        height: 30.0,
+                                                    },
+                                                    None,
+                                                ) {
+                                                    picked = Some((
+                                                        Arc::clone(&entry.image),
+                                                        entry.dpi,
+                                                        ScanTarget::ReplaceDocument,
+                                                    ));
+                                                }
+                                                if !self.pages.is_empty() {
+                                                    ui.add_space(5.0);
+                                                    if Self::pill_action_button(
+                                                        ui,
+                                                        true,
+                                                        "+ Append as Page",
+                                                        PillStyle {
+                                                            fill: ACCENT_BLUE_TINT,
+                                                            text_color: ACCENT_BLUE,
+                                                            stroke: egui::Stroke::new(
+                                                                1.0_f32,
+                                                                ACCENT_BLUE.gamma_multiply(0.35),
+                                                            ),
+                                                            height: 28.0,
+                                                        },
+                                                        None,
+                                                    ) {
+                                                        picked = Some((
+                                                            Arc::clone(&entry.image),
+                                                            entry.dpi,
+                                                            ScanTarget::AppendPage,
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        });
+
+                                        if (idx + 1) % cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+
+                        if let Some((img, dpi, target)) = picked {
+                            let new_page = self.build_scanned_page(img, dpi);
+                            match target {
+                                ScanTarget::ReplaceDocument => {
+                                    self.pages.clear();
+                                    self.pages.push(new_page);
+                                    self.current_page = 0;
+                                }
+                                ScanTarget::AppendPage => {
+                                    self.pages.push(new_page);
+                                    self.current_page = self.pages.len() - 1;
+                                }
+                            }
+                            self.active_view = RailView::Workspace;
+                            self.queue_preview_update(self.current_page);
+                        }
+                    }
+                }
+                RailView::Settings => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Default Preferences")
+                                    .strong()
+                                    .size(20.0)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Customize startup scan quality, document enhancement, and printing defaults.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Done")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(ACCENT_BLUE)
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(96.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.active_view = RailView::Workspace;
+                            }
+                        });
+                    });
+
+                    ui.add_space(16.0);
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let max_w = 720.0_f32.min(ui.available_width());
+                        ui.set_max_width(max_w);
+
+                        // Card 1: Scan & Enhancement Defaults
+                        Self::card_frame().show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Scan & Enhancement Defaults")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.add_space(10.0);
+
+                            let label_w = 140.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Default Resolution").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 12.0) / 3.0).max(70.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (dpi, label) in [
+                                    (ScanDpi::Dpi150, "150 DPI"),
+                                    (ScanDpi::Dpi300, "300 DPI"),
+                                    (ScanDpi::Dpi600, "600 DPI"),
+                                ] {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.scan_dpi == dpi,
+                                        label,
+                                        btn_w,
+                                    ) {
+                                        self.settings.scan_dpi = dpi;
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Default Scan Mode").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 6.0) / 2.0).max(90.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for mode in [ScanColorMode::Color, ScanColorMode::Grayscale] {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.scan_color == mode,
+                                        mode.label(),
+                                        btn_w,
+                                    ) {
+                                        self.settings.scan_color = mode;
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(if self.settings.bank_passbook_mode {
+                                    ACCENT_BLUE_TINT
+                                } else {
+                                    BG_CANVAS
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if self.settings.bank_passbook_mode {
+                                        ACCENT_BLUE
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(10.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut self.settings.bank_passbook_mode,
+                                            egui::RichText::new(
+                                                "Automatically apply Bank Passbook enhancement after every scan",
+                                            )
+                                            .strong(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.settings.save();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Rotates 90 deg CW, auto-crops with margin, darkens faint dot-matrix text, and preserves stamps/photos.",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Card 2: Print Defaults
+                        Self::card_frame().show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Print & Paper Defaults")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.add_space(10.0);
+
+                            let label_w = 140.0_f32;
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Paper Size").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 6.0) / 2.0).max(90.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for paper in [PaperSize::A4, PaperSize::Letter] {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.paper_size == paper,
+                                        paper.label(),
+                                        btn_w,
+                                    ) {
+                                        self.settings.paper_size = paper;
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Print Quality").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 12.0) / 3.0).max(70.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for q in
+                                    [PrintQuality::Draft, PrintQuality::Normal, PrintQuality::High]
+                                {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.print_quality == q,
+                                        q.label(),
+                                        btn_w,
+                                    ) {
+                                        self.settings.print_quality = q;
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [label_w, 30.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("Page Scaling").color(TEXT_MUTED),
+                                    ),
+                                );
+                                let btn_w = ((ui.available_width() - 6.0) / 2.0).max(90.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for s in [PrintScaling::FitToPage, PrintScaling::ActualSize] {
+                                    if Self::pill_toggle(
+                                        ui,
+                                        self.settings.print_scaling == s,
+                                        s.label(),
+                                        btn_w,
+                                    ) {
+                                        self.settings.print_scaling = s;
+                                        self.settings.save();
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Reset All Defaults")
+                                        .corner_radius(16.0)
+                                        .min_size(egui::vec2(140.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                self.settings = AppSettings::default();
+                                self.settings.save();
+                                self.status_message = "Restored default preferences.".to_owned();
+                            }
+                        });
+                    });
+                }
+                RailView::Help => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Scan & Print — Quick Guide")
+                                .strong()
+                                .size(20.0)
+                                .color(TEXT_DARK),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Back to Workspace")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(ACCENT_BLUE)
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(140.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.active_view = RailView::Workspace;
+                            }
+                        });
+                    });
+                    ui.add_space(14.0);
+                    Self::card_frame().show(ui, |ui| {
+                        ui.set_max_width(620.0);
+                        ui.label(
+                            egui::RichText::new("How to scan and print multiple pages")
+                                .strong()
+                                .size(15.0)
+                                .color(TEXT_DARK),
+                        );
+                        ui.add_space(8.0);
+                        ui.label("1. Place Page 1 face-down on the Canon scanner glass and click \"Scan Page\".");
+                        ui.label("2. Swap or flip to Page 2 and click \"+ Add Page (Scan Next)\".");
+                        ui.label("3. Use the < and > arrows on the left/right of the preview to switch pages.");
+                        ui.label("4. Click \"Print\" (or \"Print Pages...\") to print in Grayscale or Colour, or \"Save as PDF / PNG\".");
+                        ui.label("5. Click the + button above Home on the left bar whenever you want to start a fresh document.");
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("Canon G2010 Passbook Tip")
+                                .strong()
+                                .size(15.0)
+                                .color(TEXT_DARK),
+                        );
+                        ui.add_space(4.0);
+                        ui.label("For passbooks with blue stamps and passport photos, click \"Use Colour + 300 DPI (Best for Stamps)\" before scanning, then leave Colour Type on Grayscale (B&W) when printing to save ink.");
+                    });
+                }
+                RailView::Workspace => {}
+            });
+    }
+
+    fn draw_status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.is_hardware_busy() || self.processing_preview {
+                        ui.spinner();
+                    }
+                    ui.label(egui::RichText::new(&self.status_message).size(12.0));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut zoom_val = self.zoom_factor.unwrap_or(1.0);
+                        ui.label(
+                            egui::RichText::new(format!("{}%", (zoom_val * 100.0).round() as i32))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.spacing_mut().slider_width = 95.0;
+                        if ui
+                            .add(egui::Slider::new(&mut zoom_val, 0.25..=3.0).show_value(false))
+                            .changed()
+                        {
+                            self.zoom_factor = Some(zoom_val);
+                        }
+                        ui.label(egui::RichText::new("Zoom:").size(12.0).color(TEXT_MUTED));
+                        ui.separator();
+                        let page_label = if self.pages.is_empty() {
+                            "Page 1 of 1".to_owned()
+                        } else {
+                            format!("Page {} of {}", self.current_page + 1, self.pages.len())
+                        };
+                        ui.label(egui::RichText::new(page_label).size(12.0).color(TEXT_MUTED));
+                        ui.separator();
+                        if self.scanning {
+                            ui.add(
+                                egui::ProgressBar::new(self.scan_progress)
+                                    .desired_width(130.0)
+                                    .show_percentage(),
+                            );
+                        } else if self.printing {
+                            ui.add(
+                                egui::ProgressBar::new(self.print_progress)
+                                    .desired_width(130.0)
+                                    .show_percentage(),
+                            );
+                        } else {
+                            ui.label(egui::RichText::new("Idle").size(12.0).color(TEXT_MUTED));
+                        }
+                    });
+                });
+            });
+    }
+}
+
+impl eframe::App for ScanAndPrintApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+        self.draw_menu_bar(ctx);
+        self.draw_status_bar(ctx);
+        self.draw_left_rail(ctx);
+
+        if self.active_view == RailView::Workspace {
+            egui::SidePanel::right("controls_panel")
+                .resizable(false)
+                .exact_width(375.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_CANVAS)
+                        .inner_margin(egui::Margin::symmetric(10, 10)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if let Some(err) = &self.error_banner {
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(255, 235, 235))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgb(200, 60, 60),
+                                ))
+                                .corner_radius(10.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.colored_label(egui::Color32::from_rgb(160, 20, 20), err);
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        self.draw_devices_card(ui, ctx);
+                        ui.add_space(6.0);
+                        self.draw_scan_card(ui, ctx);
+                        ui.add_space(6.0);
+                        self.draw_adjust_card(ui);
+                        ui.add_space(6.0);
+                        self.draw_print_card(ui, ctx);
+                        ui.add_space(4.0);
+                    });
+                });
+
+            self.draw_preview_panel(ctx);
+        } else {
+            self.draw_secondary_view(ctx);
+        }
+
+        self.draw_popups(ctx);
+    }
+}

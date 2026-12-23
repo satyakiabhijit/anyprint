@@ -1,0 +1,718 @@
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb, RgbImage};
+use imageproc::filter::gaussian_blur_f32;
+use serde::{Deserialize, Serialize};
+
+/// Normalized crop rectangle in `[0.0, 1.0]` coordinates relative to the rotated image.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Default for CropRect {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        }
+    }
+}
+
+impl CropRect {
+    /// Returns true if the crop covers the entire image.
+    pub fn is_full(self) -> bool {
+        self.left <= 0.001 && self.top <= 0.001 && self.right >= 0.999 && self.bottom >= 0.999
+    }
+
+    /// Clamps coordinates to valid `[0.0, 1.0]` bounds with a minimum 2% size.
+    pub fn sanitized(self) -> Self {
+        let l = self.left.clamp(0.0, 0.98);
+        let t = self.top.clamp(0.0, 0.98);
+        let r = self.right.clamp(l + 0.02, 1.0);
+        let b = self.bottom.clamp(t + 0.02, 1.0);
+        Self {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+}
+
+/// All non-destructive edits applied to a scanned page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditParams {
+    /// Brightness offset in `[-1.0, 1.0]` (0.0 = neutral).
+    pub brightness: f32,
+    /// Contrast adjustment in `[-1.0, 1.0]` (0.0 = neutral).
+    pub contrast: f32,
+    /// Black point / shadow deepening in `[0.0, 1.0]` (0.0 = off).
+    pub black_point: f32,
+    /// Highlights / white-point bleaching in `[0.0, 1.0]` (0.0 = off).
+    pub highlights: f32,
+    /// Unsharp-mask sharpness in `[0.0, 2.0]` (0.0 = off).
+    pub sharpness: f32,
+    /// Colour intensity (saturation) multiplier in `[0.0, 2.0]` (1.0 = neutral).
+    pub color_intensity: f32,
+    /// Colour warmth / temperature in `[-1.0, 1.0]` (negative = cooler, positive = warmer).
+    pub warmth: f32,
+    /// One-click document enhancement (adaptive levels + text darkening).
+    pub enhance_document: bool,
+    /// Clockwise rotation in 90-degree steps (`0`, `1`, `2`, `3`).
+    pub rotation_steps: u8,
+    /// Normalized crop applied after rotation.
+    pub crop: CropRect,
+}
+
+impl Default for EditParams {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            black_point: 0.0,
+            highlights: 0.0,
+            sharpness: 0.0,
+            color_intensity: 1.0,
+            warmth: 0.0,
+            enhance_document: false,
+            rotation_steps: 0,
+            crop: CropRect::default(),
+        }
+    }
+}
+
+impl EditParams {
+    /// Default Bank Passbook enhancement preset tuned for Canon G2010 passbook scans:
+    /// - Rotate 90° CW so landscape passbook text reads upright
+    /// - Chroma-aware document enhancement (darkens faint dot-matrix text without crushing photo/stamps)
+    /// - Brightness -10 (applied before contrast so thin dots stay dark), Contrast +18, Black Point +10, Highlights +8
+    /// - Sharpness +30 (connects dot-matrix characters), Warmth -15, Colour Intensity 130%
+    pub fn bank_passbook_preset() -> Self {
+        Self {
+            brightness: -0.10,
+            contrast: 0.18,
+            black_point: 0.10,
+            highlights: 0.08,
+            sharpness: 0.30,
+            color_intensity: 1.30,
+            warmth: -0.15,
+            enhance_document: true,
+            rotation_steps: 1,
+            crop: CropRect::default(),
+        }
+    }
+
+    /// Returns true if no tonal/colour/filter adjustments are active.
+    pub fn is_tonal_identity(&self) -> bool {
+        !self.enhance_document
+            && self.brightness.abs() < 1e-4
+            && self.contrast.abs() < 1e-4
+            && self.black_point < 1e-4
+            && self.highlights < 1e-4
+            && self.sharpness < 1e-4
+            && (self.color_intensity - 1.0).abs() < 1e-4
+            && self.warmth.abs() < 1e-4
+    }
+
+    /// Rotates 90 degrees clockwise.
+    pub fn rotate_cw(&mut self) {
+        self.rotation_steps = (self.rotation_steps + 1) % 4;
+    }
+
+    /// Rotates 90 degrees counter-clockwise.
+    pub fn rotate_ccw(&mut self) {
+        self.rotation_steps = (self.rotation_steps + 3) % 4;
+    }
+}
+
+/// Builds a downscaled proxy image for fast live slider previews.
+pub fn make_preview_proxy(original: &DynamicImage, max_edge: u32) -> DynamicImage {
+    if original.width().max(original.height()) <= max_edge {
+        original.clone()
+    } else {
+        original.resize(max_edge, max_edge, FilterType::Triangle)
+    }
+}
+
+/// Automatically detects the document bounds on the scanner glass, ignoring outer scanner-lid edges.
+pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect {
+    let rotated = match rotation_steps % 4 {
+        1 => source.rotate90(),
+        2 => source.rotate180(),
+        3 => source.rotate270(),
+        _ => source.clone(),
+    };
+
+    let small = make_preview_proxy(&rotated, 256).to_luma8();
+    let (w, h) = small.dimensions();
+    if w < 24 || h < 24 {
+        return CropRect::default();
+    }
+
+    // Ignore outer 3% where flatbed lid shadows often appear.
+    let margin_x = ((w as f32 * 0.03).round() as u32).max(2);
+    let margin_y = ((h as f32 * 0.03).round() as u32).max(2);
+    let x0 = margin_x;
+    let y0 = margin_y;
+    let x1 = w.saturating_sub(margin_x);
+    let y1 = h.saturating_sub(margin_y);
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return CropRect::default();
+    }
+
+    // Estimate scanner glass background luminance from the inner border ring.
+    let mut ring_vals = Vec::new();
+    for x in x0..x1 {
+        ring_vals.push(small.get_pixel(x, y0).0[0]);
+        ring_vals.push(small.get_pixel(x, y1 - 1).0[0]);
+    }
+    for y in y0..y1 {
+        ring_vals.push(small.get_pixel(x0, y).0[0]);
+        ring_vals.push(small.get_pixel(x1 - 1, y).0[0]);
+    }
+    ring_vals.sort_unstable();
+    let bg_luma = ring_vals.get(ring_vals.len() / 2).copied().unwrap_or(245) as i16;
+
+    // A pixel belongs to document content if it differs from glass background or has local edge contrast.
+    let mut row_hits = vec![0u32; h as usize];
+    let mut col_hits = vec![0u32; w as usize];
+
+    for y in (y0 + 1)..(y1 - 1) {
+        for x in (x0 + 1)..(x1 - 1) {
+            let p = small.get_pixel(x, y).0[0] as i16;
+            let px = small.get_pixel(x + 1, y).0[0] as i16;
+            let py = small.get_pixel(x, y + 1).0[0] as i16;
+            let grad = (p - px).abs() + (p - py).abs();
+            let diff_from_bg = (p - bg_luma).abs();
+            if diff_from_bg > 12 || grad > 16 {
+                row_hits[y as usize] += 1;
+                col_hits[x as usize] += 1;
+            }
+        }
+    }
+
+    let min_row_hits = ((x1 - x0) as f32 * 0.012).max(2.0) as u32;
+    let min_col_hits = ((y1 - y0) as f32 * 0.012).max(2.0) as u32;
+
+    let top = (y0..y1).find(|&y| row_hits[y as usize] >= min_row_hits);
+    let bottom = (y0..y1).rfind(|&y| row_hits[y as usize] >= min_row_hits);
+    let left = (x0..x1).find(|&x| col_hits[x as usize] >= min_col_hits);
+    let right = (x0..x1).rfind(|&x| col_hits[x as usize] >= min_col_hits);
+
+    let (Some(t), Some(b), Some(l), Some(r)) = (top, bottom, left, right) else {
+        return CropRect::default();
+    };
+
+    if r <= l + 10 || b <= t + 10 {
+        return CropRect::default();
+    }
+
+    let pad = 0.025_f32;
+    CropRect {
+        left: (l as f32 / w as f32) - pad,
+        top: (t as f32 / h as f32) - pad,
+        right: ((r + 1) as f32 / w as f32) + pad,
+        bottom: ((b + 1) as f32 / h as f32) + pad,
+    }
+    .sanitized()
+}
+
+/// Applies geometry (rotation + crop) only, keeping tonal values untouched.
+/// Used for "Hold to Compare" with the original scan.
+pub fn apply_geometry(source: &DynamicImage, params: &EditParams) -> DynamicImage {
+    let rotated = match params.rotation_steps % 4 {
+        1 => source.rotate90(),
+        2 => source.rotate180(),
+        3 => source.rotate270(),
+        _ => source.clone(),
+    };
+
+    let crop = params.crop.sanitized();
+    if crop.is_full() {
+        return rotated;
+    }
+
+    let (w, h) = rotated.dimensions();
+    let x = ((crop.left * w as f32).round() as u32).min(w.saturating_sub(1));
+    let y = ((crop.top * h as f32).round() as u32).min(h.saturating_sub(1));
+    let cw = (((crop.right - crop.left) * w as f32).round() as u32)
+        .max(1)
+        .min(w.saturating_sub(x));
+    let ch = (((crop.bottom - crop.top) * h as f32).round() as u32)
+        .max(1)
+        .min(h.saturating_sub(y));
+
+    rotated.crop_imm(x, y, cw, ch)
+}
+
+/// Applies the complete non-destructive edit pipeline to a copy of `source`.
+/// Works identically on the preview proxy and on the full-resolution scan.
+pub fn apply_edits(source: &DynamicImage, params: &EditParams) -> DynamicImage {
+    let geo = apply_geometry(source, params);
+    if params.is_tonal_identity() {
+        return geo;
+    }
+
+    let mut rgb = geo.to_rgb8();
+
+    if params.enhance_document {
+        enhance_document_in_place(&mut rgb);
+    }
+
+    apply_tonal_and_color_in_place(&mut rgb, params);
+
+    let total_sharpness = params.sharpness + if params.enhance_document { 0.35 } else { 0.0 };
+    if total_sharpness > 0.01 {
+        rgb = apply_unsharp_mask(&rgb, total_sharpness, 0.9);
+    }
+
+    DynamicImage::ImageRgb8(rgb)
+}
+
+/// Whitens paper background and darkens faint dot-matrix text without crushing colour photos/stamps.
+fn enhance_document_in_place(rgb: &mut RgbImage) {
+    let (ink_floor, paper_white) = estimate_ink_and_paper_levels(rgb);
+    let inv_span = 1.0 / (paper_white - ink_floor).max(0.18);
+
+    for pixel in rgb.pixels_mut() {
+        let r = f32::from(pixel.0[0]) / 255.0;
+        let g = f32::from(pixel.0[1]) / 255.0;
+        let b = f32::from(pixel.0[2]) / 255.0;
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b).max(1e-5);
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+
+        let stretched = ((lum - ink_floor) * inv_span).clamp(0.0, 1.0);
+        // Apply stronger darkening gamma to neutral/low-chroma ink (faint dot-matrix text)
+        // while keeping coloured stamps and photos natural.
+        let gamma = if chroma < 0.12 { 1.85_f32 } else { 1.15_f32 };
+        let darkened = stretched.powf(gamma);
+        let target_lum = if darkened > 0.92 {
+            1.0
+        } else {
+            darkened / 0.92
+        };
+
+        let ratio = target_lum / lum;
+        let nr = if target_lum >= 0.999 {
+            1.0
+        } else {
+            (r * ratio).clamp(0.0, 1.0)
+        };
+        let ng = if target_lum >= 0.999 {
+            1.0
+        } else {
+            (g * ratio).clamp(0.0, 1.0)
+        };
+        let nb = if target_lum >= 0.999 {
+            1.0
+        } else {
+            (b * ratio).clamp(0.0, 1.0)
+        };
+
+        pixel.0[0] = (nr * 255.0).round() as u8;
+        pixel.0[1] = (ng * 255.0).round() as u8;
+        pixel.0[2] = (nb * 255.0).round() as u8;
+    }
+}
+
+/// Estimates `(ink_floor, paper_white)` in `[0.0, 1.0]` from the luminance histogram.
+fn estimate_ink_and_paper_levels(rgb: &RgbImage) -> (f32, f32) {
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+
+    for (idx, p) in rgb.pixels().enumerate() {
+        if idx % 4 != 0 {
+            continue;
+        }
+        let lum =
+            (0.299 * f32::from(p.0[0]) + 0.587 * f32::from(p.0[1]) + 0.114 * f32::from(p.0[2]))
+                .clamp(0.0, 255.0) as usize;
+        hist[lum] += 1;
+        total += 1;
+    }
+
+    if total == 0 {
+        return (0.12, 0.88);
+    }
+
+    let p2_target = (total as f32 * 0.02).max(1.0) as u32;
+    let p85_target = (total as f32 * 0.85) as u32;
+
+    let mut accum = 0u32;
+    let mut p2 = 30usize;
+    let mut p85 = 225usize;
+    let mut found_p2 = false;
+
+    for (bin, &count) in hist.iter().enumerate() {
+        accum += count;
+        if !found_p2 && accum >= p2_target {
+            p2 = bin;
+            found_p2 = true;
+        }
+        if accum >= p85_target {
+            p85 = bin;
+            break;
+        }
+    }
+
+    let ink_floor = ((p2 as f32 / 255.0) * 0.72).clamp(0.04, 0.50);
+    let paper_white = (p85 as f32 / 255.0).clamp(ink_floor + 0.22, 0.95);
+    (ink_floor, paper_white)
+}
+
+fn apply_tonal_and_color_in_place(rgb: &mut RgbImage, params: &EditParams) {
+    let bp = (params.black_point.clamp(0.0, 1.0) * 0.45).clamp(0.0, 0.45);
+    let wp = (1.0 - params.highlights.clamp(0.0, 1.0) * 0.45).clamp(bp + 0.15, 1.0);
+    let adjust_levels = bp > 1e-4 || wp < 0.999;
+    let inv_level_span = 1.0 / (wp - bp);
+
+    let b = params.brightness.clamp(-1.0, 1.0) * 0.35;
+    let c = if params.contrast >= 0.0 {
+        1.0 + params.contrast.clamp(0.0, 1.0) * 1.6
+    } else {
+        1.0 + params.contrast.clamp(-1.0, 0.0) * 0.75
+    };
+    let adjust_brightness_contrast = b.abs() > 1e-4 || (c - 1.0).abs() > 1e-4;
+
+    let sat = params.color_intensity.clamp(0.0, 2.0);
+    let adjust_saturation = (sat - 1.0).abs() > 1e-4;
+
+    let warmth = params.warmth.clamp(-1.0, 1.0);
+    let adjust_warmth = warmth.abs() > 1e-4;
+
+    if !adjust_levels && !adjust_brightness_contrast && !adjust_saturation && !adjust_warmth {
+        return;
+    }
+
+    for pixel in rgb.pixels_mut() {
+        let mut r = f32::from(pixel.0[0]) / 255.0;
+        let mut g = f32::from(pixel.0[1]) / 255.0;
+        let mut bl = f32::from(pixel.0[2]) / 255.0;
+
+        if adjust_warmth {
+            // Cooler (negative warmth) gently lowers red and raises blue to neutralize cream/pink paper cast.
+            r = (r * (1.0 + warmth * 0.25)).clamp(0.0, 1.0);
+            bl = (bl * (1.0 - warmth * 0.25)).clamp(0.0, 1.0);
+        }
+
+        if adjust_levels {
+            r = ((r - bp) * inv_level_span).clamp(0.0, 1.0);
+            g = ((g - bp) * inv_level_span).clamp(0.0, 1.0);
+            bl = ((bl - bp) * inv_level_span).clamp(0.0, 1.0);
+        }
+
+        if adjust_brightness_contrast {
+            // Apply brightness before contrast so lowering brightness keeps faint text dark under contrast.
+            r = (((r + b) - 0.5) * c + 0.5).clamp(0.0, 1.0);
+            g = (((g + b) - 0.5) * c + 0.5).clamp(0.0, 1.0);
+            bl = (((bl + b) - 0.5) * c + 0.5).clamp(0.0, 1.0);
+        }
+
+        if adjust_saturation {
+            let luma = 0.299 * r + 0.587 * g + 0.114 * bl;
+            if sat > 1.0 {
+                let extra = sat - 1.0;
+                let max_c = r.max(g).max(bl);
+                let min_c = r.min(g).min(bl);
+                let chroma = max_c - min_c;
+                let chroma_boost = 1.0 + extra * 1.6;
+                let deepen = if luma < 0.94 && chroma > 0.02 {
+                    1.0 - extra * 0.24 * (chroma * 2.0).clamp(0.15, 1.0)
+                } else {
+                    1.0
+                };
+                let target_luma = (luma * deepen).clamp(0.0, 1.0);
+                r = (target_luma + (r - luma) * chroma_boost).clamp(0.0, 1.0);
+                g = (target_luma + (g - luma) * chroma_boost).clamp(0.0, 1.0);
+                bl = (target_luma + (bl - luma) * chroma_boost).clamp(0.0, 1.0);
+            } else {
+                r = (luma + (r - luma) * sat).clamp(0.0, 1.0);
+                g = (luma + (g - luma) * sat).clamp(0.0, 1.0);
+                bl = (luma + (bl - luma) * sat).clamp(0.0, 1.0);
+            }
+        }
+
+        pixel.0[0] = (r * 255.0).round() as u8;
+        pixel.0[1] = (g * 255.0).round() as u8;
+        pixel.0[2] = (bl * 255.0).round() as u8;
+    }
+}
+
+fn apply_unsharp_mask(rgb: &RgbImage, amount: f32, sigma: f32) -> RgbImage {
+    let blurred = gaussian_blur_f32(rgb, sigma);
+    let (w, h) = rgb.dimensions();
+    let mut out = ImageBuffer::new(w, h);
+
+    for (x, y, orig_px) in rgb.enumerate_pixels() {
+        let blur_px = blurred.get_pixel(x, y);
+        let mut channels = [0u8; 3];
+        for i in 0..3 {
+            let o = f32::from(orig_px.0[i]);
+            let b = f32::from(blur_px.0[i]);
+            let sharpened = (o + amount * (o - b)).clamp(0.0, 255.0);
+            channels[i] = sharpened.round() as u8;
+        }
+        out.put_pixel(x, y, Rgb(channels));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn sample_rgb_image(w: u32, h: u32) -> DynamicImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / w.max(1)) as u8;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = 128u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn default_params_preserve_image() {
+        let orig = sample_rgb_image(32, 24);
+        let out = apply_edits(&orig, &EditParams::default());
+        assert_eq!(orig.to_rgb8().as_raw(), out.to_rgb8().as_raw());
+    }
+
+    #[test]
+    fn brightness_shifts_pixels_in_expected_direction() {
+        let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([100, 100, 100])));
+        let brighter = apply_edits(
+            &orig,
+            &EditParams {
+                brightness: 0.4,
+                ..Default::default()
+            },
+        );
+        let darker = apply_edits(
+            &orig,
+            &EditParams {
+                brightness: -0.4,
+                ..Default::default()
+            },
+        );
+
+        assert!(brighter.to_rgb8().get_pixel(0, 0).0[0] > 125);
+        assert!(darker.to_rgb8().get_pixel(0, 0).0[0] < 75);
+        assert_eq!(orig.to_rgb8().get_pixel(0, 0).0[0], 100);
+    }
+
+    #[test]
+    fn contrast_expands_around_midpoint() {
+        let mut img = RgbImage::new(2, 1);
+        img.put_pixel(0, 0, Rgb([80, 80, 80]));
+        img.put_pixel(1, 0, Rgb([180, 180, 180]));
+        let orig = DynamicImage::ImageRgb8(img);
+
+        let out = apply_edits(
+            &orig,
+            &EditParams {
+                contrast: 0.5,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        assert!(out.get_pixel(0, 0).0[0] < 80);
+        assert!(out.get_pixel(1, 0).0[0] > 180);
+    }
+
+    #[test]
+    fn black_point_and_highlights_deepen_shadows_and_bleach_whites() {
+        let mut img = RgbImage::new(2, 1);
+        img.put_pixel(0, 0, Rgb([40, 40, 40]));
+        img.put_pixel(1, 0, Rgb([235, 235, 235]));
+        let orig = DynamicImage::ImageRgb8(img);
+
+        let out = apply_edits(
+            &orig,
+            &EditParams {
+                black_point: 0.30,
+                highlights: 0.18,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        assert!(out.get_pixel(0, 0).0[0] < 20);
+        assert_eq!(out.get_pixel(1, 0).0[0], 255);
+    }
+
+    #[test]
+    fn cool_warmth_neutralizes_reddish_paper_cast() {
+        let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([220, 210, 200])));
+        let cooled = apply_edits(
+            &orig,
+            &EditParams {
+                warmth: -0.15,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+        let p = cooled.get_pixel(0, 0).0;
+        assert!(p[0] < 220);
+        assert!(p[2] > 200);
+    }
+
+    #[test]
+    fn zero_color_intensity_produces_grayscale() {
+        let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([220, 40, 90])));
+        let out = apply_edits(
+            &orig,
+            &EditParams {
+                color_intensity: 0.0,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        let p = out.get_pixel(0, 0).0;
+        assert_eq!(p[0], p[1]);
+        assert_eq!(p[1], p[2]);
+    }
+
+    #[test]
+    fn high_color_intensity_deepens_and_saturates_color() {
+        let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([140, 160, 210])));
+        let out = apply_edits(
+            &orig,
+            &EditParams {
+                color_intensity: 1.8,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        let p = out.get_pixel(0, 0).0;
+        let orig_spread = 210 - 140;
+        let new_spread = p[2].saturating_sub(p[0]);
+        assert!(new_spread > orig_spread);
+        assert!(p[0] < 140);
+    }
+
+    #[test]
+    fn sharpness_increases_edge_difference() {
+        let mut img = RgbImage::new(10, 10);
+        for y in 0..10 {
+            for x in 0..10 {
+                let v = if x < 5 { 90 } else { 170 };
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let sharp = apply_edits(
+            &orig,
+            &EditParams {
+                sharpness: 1.5,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        let left_edge = sharp.get_pixel(4, 5).0[0];
+        let right_edge = sharp.get_pixel(5, 5).0[0];
+        assert!(left_edge < 90);
+        assert!(right_edge > 170);
+    }
+
+    #[test]
+    fn enhance_document_whitens_background_and_darkens_washed_out_text() {
+        let mut img = RgbImage::from_pixel(40, 40, Rgb([235, 235, 235]));
+        for y in 14..26 {
+            for x in 14..26 {
+                img.put_pixel(x, y, Rgb([155, 155, 155]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let enhanced = apply_edits(
+            &orig,
+            &EditParams {
+                enhance_document: true,
+                ..Default::default()
+            },
+        )
+        .to_rgb8();
+
+        let bg = enhanced.get_pixel(2, 2).0[0];
+        let text = enhanced.get_pixel(20, 20).0[0];
+        assert_eq!(bg, 255);
+        assert!(text < 85, "expected crisp dark text (<85), got {text}");
+    }
+
+    #[test]
+    fn auto_crop_detects_centered_document_on_white_glass() {
+        let mut img = RgbImage::from_pixel(100, 100, Rgb([250, 250, 250]));
+        for y in 20..80 {
+            for x in 25..75 {
+                img.put_pixel(x, y, Rgb([180, 180, 180]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let crop = auto_crop_document(&orig, 0);
+
+        assert!(crop.left > 0.15 && crop.left < 0.30);
+        assert!(crop.right > 0.70 && crop.right < 0.85);
+        assert!(crop.top > 0.10 && crop.top < 0.25);
+        assert!(crop.bottom > 0.75 && crop.bottom < 0.90);
+    }
+
+    #[test]
+    fn rotation_and_crop_produce_expected_dimensions() {
+        let orig = sample_rgb_image(40, 20);
+        let params = EditParams {
+            rotation_steps: 1,
+            crop: CropRect {
+                left: 0.25,
+                top: 0.0,
+                right: 0.75,
+                bottom: 0.5,
+            },
+            ..Default::default()
+        };
+        let out = apply_edits(&orig, &params);
+        assert_eq!(out.dimensions(), (10, 20));
+    }
+
+    #[test]
+    fn bank_passbook_preset_matches_recommended_values() {
+        let p = EditParams::bank_passbook_preset();
+        assert!(p.enhance_document);
+        assert_eq!(p.rotation_steps, 1);
+        assert!(p.contrast > 0.0);
+        assert!(p.brightness < 0.0);
+        assert!(p.black_point > 0.0);
+        assert!(p.highlights > 0.0);
+        assert!((p.sharpness - 0.30).abs() < 1e-4);
+        assert!((p.warmth - (-0.15)).abs() < 1e-4);
+        assert!(p.color_intensity > 1.0);
+    }
+
+    #[test]
+    fn rgba_input_is_handled_cleanly() {
+        let mut rgba = image::RgbaImage::new(8, 8);
+        rgba.put_pixel(0, 0, Rgba([100, 150, 200, 255]));
+        let orig = DynamicImage::ImageRgba8(rgba);
+        let out = apply_edits(
+            &orig,
+            &EditParams {
+                brightness: 0.1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.dimensions(), (8, 8));
+    }
+}

@@ -1,0 +1,47 @@
+[package]
+name = "scan-and-print"
+version = "0.1.0"
+edition = "2021"
+description = "Simple photocopy-style Windows app for Canon USB scanners and printers"
+license = "MIT"
+repository = "https://github.com/satyakiabhijit/anyprint"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
+imageproc = "0.25"
+pdf-writer = "0.12"
+rfd = "0.15"
+windows-core = "0.59"
+
+[dependencies.windows]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_Devices_ImageAcquisition",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev.package."*"]
+opt-level = 2
