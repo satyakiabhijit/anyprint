@@ -71,3 +71,15 @@ jobs:
           files: |
             installer\output\AnyPrint-Setup-x64.exe
             AnyPrint-Windows-x64.zip
+
+      - name: Keep only the latest GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $currentTag = "${{ github.ref_name }}"
+          $oldTags = gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq ".[].tagName" | Where-Object { $_ -and $_ -ne $currentTag }
+          foreach ($tag in $oldTags) {
+            gh release delete $tag --repo "${{ github.repository }}" --yes
+          }
