@@ -2168,8 +2168,10 @@ impl AnyPrintApp {
                         let has_crop = !e.crop.is_full();
                         let has_quad = e.perspective_quad.is_some();
                         let is_bank_preset = e.enhance_document && e.rotation_steps == 1;
-                        let is_normal_preset =
-                            !e.enhance_document && e.contrast.abs() > 0.01 && e.rotation_steps == 0;
+                        let is_normal_preset = !e.enhance_document
+                            && (e.contrast - 0.12).abs() < 0.02
+                            && (e.color_intensity - 1.15).abs() < 0.02
+                            && e.rotation_steps == 0;
                         let any_edit =
                             has_tone_or_enhance || has_crop || has_quad || e.rotation_steps != 0;
                         (
@@ -2218,6 +2220,7 @@ impl AnyPrintApp {
                             .inner_margin(8.0);
 
                         let bank_resp = bank_frame.show(ui, |ui| {
+                            ui.style_mut().interaction.selectable_labels = false;
                             ui.set_width(half_card_w - 18.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -2251,7 +2254,12 @@ impl AnyPrintApp {
                             });
                         });
 
-                        if bank_resp.response.interact(egui::Sense::click()).clicked() {
+                        if bank_resp
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             let next = if bank_active {
                                 DocumentPreset::None
                             } else {
@@ -2286,6 +2294,7 @@ impl AnyPrintApp {
                             .inner_margin(8.0);
 
                         let normal_resp = normal_frame.show(ui, |ui| {
+                            ui.style_mut().interaction.selectable_labels = false;
                             ui.set_width(half_card_w - 18.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -2322,6 +2331,7 @@ impl AnyPrintApp {
                         if normal_resp
                             .response
                             .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
                             let next = if normal_active {
@@ -4231,6 +4241,7 @@ impl AnyPrintApp {
                         .inner_margin(12.0);
 
                     let resp = frame.show(ui, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
                         ui.set_width(half_w - 26.0);
                         ui.horizontal(|ui| {
                             // Mini A4 layout schematic
@@ -4305,7 +4316,12 @@ impl AnyPrintApp {
                         });
                     });
 
-                    if resp.response.interact(egui::Sense::click()).clicked() {
+                    if resp
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.preset_kind = kind;
                     }
                 }
