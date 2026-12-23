@@ -44,7 +44,9 @@
   - **Manual Tab**: Fine-tune **Brightness**, **Contrast**, **Black Point**, **Highlights**, **Sharpness**, **Colour Depth** (Xerox-style deep saturation), and **Warmth**, plus **Rotate**, interactive drag **Crop**, **Zoom/Pan**, **Reset**, and **Hold-to-Compare**.
 - **Simple Photocopy Printing (Windows GDI)**:
   - Clean **Print Page** popup with **Copies (`1–99`)**, **All Pages / Current Page**, **Grayscale (B&W)** defaulted to save ink (or **Colour**), and collapsible **More Options** (**A4 / Letter**, **Draft / Normal / High**, **Fit to Page / Actual Size**).
-- **Multi-Page PDF & PNG Export**: Save all scanned pages as a single multi-page PDF at exact physical DPI, or export PNGs.
+- **Multi-Page PDF & PNG Support**:
+  - **Drag & Drop Existing PDFs or Images** (`.pdf`, `.png`, `.jpg`, `.bmp`, `.tiff`) directly into the window (or use **File → Open PDF / Image...**) to preview, enhance, print, or combine pages.
+  - Export all scanned or imported pages into a single multi-page PDF at exact physical DPI, or export PNGs.
 - **Persistent Settings & Session History**: Remembers your last device and preferences in `%APPDATA%\AnyPrint\AnyPrint\settings.json`, plus a **Recent Scans** gallery for the current session.
 
 ---

@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::export::{save_pages_as_pdf, save_pages_as_png};
+use crate::import::{import_file, is_supported_import_file, ImportedPage};
 use crate::printer::{
     list_printers, pick_default_printer_index, print_pages, PrintJobRequest, PrinterDevice,
 };
@@ -92,6 +93,14 @@ enum WorkerEvent {
     },
     PrintFinished(Result<(), AppError>),
     SaveFinished(Result<String, AppError>),
+    ImportProgress {
+        progress: f32,
+        message: String,
+    },
+    ImportFinished {
+        target: ScanTarget,
+        result: Result<Vec<ImportedPage>, AppError>,
+    },
     PreviewReady {
         page_index: usize,
         generation: u64,
@@ -128,6 +137,10 @@ pub struct AnyPrintApp {
     printing: bool,
     print_progress: f32,
     saving: bool,
+    importing: bool,
+    import_progress: f32,
+    import_stage_text: String,
+    pending_drop_paths: Option<Vec<std::path::PathBuf>>,
 
     active_view: RailView,
     recent_scans: Vec<RecentScanEntry>,
@@ -231,6 +244,10 @@ impl AnyPrintApp {
             printing: false,
             print_progress: 0.0,
             saving: false,
+            importing: false,
+            import_progress: 0.0,
+            import_stage_text: String::new(),
+            pending_drop_paths: None,
             active_view: RailView::Workspace,
             recent_scans: Vec::new(),
             app_logo,
@@ -257,7 +274,7 @@ impl AnyPrintApp {
     }
 
     fn is_hardware_busy(&self) -> bool {
-        self.detecting_devices || self.scanning || self.printing || self.saving
+        self.detecting_devices || self.scanning || self.printing || self.saving || self.importing
     }
 
     fn active_page(&self) -> Option<&ScannedPage> {
@@ -316,6 +333,85 @@ impl AnyPrintApp {
                 ctx_prog.request_repaint();
             });
             let _ = tx.send(WorkerEvent::ScanFinished { target, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_file_dialog(&mut self, ctx: egui::Context) {
+        if self.is_hardware_busy() {
+            return;
+        }
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title("Open PDF or Image")
+            .add_filter(
+                "PDF & Images",
+                &["pdf", "png", "jpg", "jpeg", "bmp", "tif", "tiff"],
+            )
+            .add_filter("PDF Documents", &["pdf"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tif", "tiff"])
+            .pick_files()
+        else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if self.pages.is_empty() {
+            self.start_import(ctx, paths, ScanTarget::ReplaceDocument);
+        } else {
+            self.pending_drop_paths = Some(paths);
+        }
+    }
+
+    fn start_import(
+        &mut self,
+        ctx: egui::Context,
+        paths: Vec<std::path::PathBuf>,
+        target: ScanTarget,
+    ) {
+        if self.is_hardware_busy() || paths.is_empty() {
+            return;
+        }
+        self.active_view = RailView::Workspace;
+        self.importing = true;
+        self.import_progress = 0.03;
+        self.import_stage_text = "Reading file...".to_owned();
+        self.error_banner = None;
+        self.crop_mode = false;
+        self.status_message = "Importing PDF / image...".to_owned();
+
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let total_files = paths.len();
+            let mut all_pages = Vec::new();
+            let mut err_out: Option<AppError> = None;
+
+            for (file_idx, path) in paths.into_iter().enumerate() {
+                let tx_prog = tx.clone();
+                let ctx_prog = ctx.clone();
+                let base = file_idx as f32 / total_files as f32;
+                let span = 1.0 / total_files as f32;
+
+                match import_file(&path, move |p, msg| {
+                    let _ = tx_prog.send(WorkerEvent::ImportProgress {
+                        progress: base + p * span,
+                        message: msg.to_owned(),
+                    });
+                    ctx_prog.request_repaint();
+                }) {
+                    Ok(mut pages) => all_pages.append(&mut pages),
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            let result = match err_out {
+                Some(e) => Err(e),
+                None => Ok(all_pages),
+            };
+            let _ = tx.send(WorkerEvent::ImportFinished { target, result });
             ctx.request_repaint();
         });
     }
@@ -683,6 +779,61 @@ impl AnyPrintApp {
                         }
                     }
                 }
+                WorkerEvent::ImportProgress { progress, message } => {
+                    self.import_progress = progress.clamp(0.0, 1.0);
+                    self.import_stage_text = message.clone();
+                    self.status_message = message;
+                }
+                WorkerEvent::ImportFinished { target, result } => {
+                    self.importing = false;
+                    self.import_progress = 0.0;
+                    self.import_stage_text.clear();
+
+                    match result {
+                        Ok(imported_pages) if !imported_pages.is_empty() => {
+                            let count = imported_pages.len();
+                            if target == ScanTarget::ReplaceDocument {
+                                self.pages.clear();
+                            }
+                            let first_new_idx = self.pages.len();
+
+                            for imported in imported_pages {
+                                let orig_arc = Arc::new(imported.image);
+                                let proxy =
+                                    Arc::new(make_preview_proxy(&orig_arc, PREVIEW_MAX_EDGE));
+                                self.pages.push(ScannedPage {
+                                    original_image: orig_arc,
+                                    preview_proxy: proxy,
+                                    dpi: imported.dpi,
+                                    edit_params: EditParams::default(),
+                                    edit_generation: 0,
+                                    preview_texture: None,
+                                    compare_texture: None,
+                                });
+                            }
+
+                            self.current_page = first_new_idx;
+                            self.zoom_factor = None;
+                            self.pan_offset = egui::Vec2::ZERO;
+                            self.crop_mode = false;
+                            self.error_banner = None;
+                            self.status_message = format!("Loaded {count} page(s).");
+
+                            for idx in first_new_idx..self.pages.len() {
+                                self.queue_preview_update(idx);
+                            }
+                        }
+                        Ok(_) => {
+                            self.error_banner =
+                                Some("No pages were found in the dropped file.".to_owned());
+                            self.status_message = "Import failed.".to_owned();
+                        }
+                        Err(e) => {
+                            self.error_banner = Some(e.to_string());
+                            self.status_message = "Import failed.".to_owned();
+                        }
+                    }
+                }
                 WorkerEvent::PreviewReady {
                     page_index,
                     generation,
@@ -1007,6 +1158,28 @@ impl AnyPrintApp {
                             ui.close_menu();
                             self.start_scan(ctx.clone(), ScanTarget::AppendPage);
                         }
+                        if ui
+                            .add_enabled(
+                                !self.is_hardware_busy(),
+                                egui::Button::new("Open PDF / Image..."),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.open_file_dialog(ctx.clone());
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                !self.is_hardware_busy(),
+                                egui::Button::new("Open PDF / Image..."),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.open_file_dialog(ctx.clone());
+                        }
+                        ui.separator();
                         let has_img = !self.pages.is_empty() && !self.is_hardware_busy();
                         if ui
                             .add_enabled(has_img, egui::Button::new("Print..."))
@@ -1917,6 +2090,326 @@ impl AnyPrintApp {
             return;
         }
 
+        // 1b. Live PDF / Image Import Progress Modal Popup
+        if self.importing {
+            egui::Area::new(egui::Id::new("import_modal_backdrop"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 65),
+                    );
+                    ui.allocate_rect(screen, egui::Sense::click());
+                });
+
+            egui::Window::new("Opening File")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CARD)
+                        .corner_radius(16.0)
+                        .inner_margin(20.0),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Importing PDF / Image")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(&self.import_stage_text)
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::ProgressBar::new(self.import_progress)
+                            .desired_width(ui.available_width())
+                            .show_percentage()
+                            .animate(true),
+                    );
+                });
+            return;
+        }
+
+        // 1c. Dropped file prompt when pages already exist
+        if let Some(paths) = self.pending_drop_paths.clone() {
+            egui::Area::new(egui::Id::new("drop_choice_backdrop"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 55),
+                    );
+                    ui.allocate_rect(screen, egui::Sense::click());
+                });
+
+            let mut choice: Option<ScanTarget> = None;
+            let mut cancel = false;
+
+            egui::Window::new("Open Dropped File")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CARD)
+                        .corner_radius(16.0)
+                        .inner_margin(18.0),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    let file_label = paths
+                        .first()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    ui.label(
+                        egui::RichText::new(format!("Open \"{file_label}\"?"))
+                            .strong()
+                            .size(14.5)
+                            .color(TEXT_DARK),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Replace your current document or add these pages at the end?",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = (ui.available_width() - 12.0) / 3.0;
+                        if ui
+                            .add(
+                                egui::Button::new("Cancel")
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Replace").color(TEXT_DARK).strong(),
+                                )
+                                .fill(ACCENT_BLUE_TINT)
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(ScanTarget::ReplaceDocument);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+ Append")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ACCENT_BLUE)
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(ScanTarget::AppendPage);
+                        }
+                    });
+                });
+
+            if cancel {
+                self.pending_drop_paths = None;
+            } else if let Some(target) = choice {
+                self.pending_drop_paths = None;
+                self.start_import(ctx.clone(), paths, target);
+            }
+            return;
+        }
+
+        // 1b. Live PDF / Image Import Progress Modal Popup
+        if self.importing {
+            egui::Area::new(egui::Id::new("import_modal_backdrop"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 65),
+                    );
+                    ui.allocate_rect(screen, egui::Sense::click());
+                });
+
+            egui::Window::new("Opening File")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CARD)
+                        .corner_radius(16.0)
+                        .inner_margin(20.0),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Importing PDF / Image")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(TEXT_DARK),
+                            );
+                            ui.label(
+                                egui::RichText::new(&self.import_stage_text)
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::ProgressBar::new(self.import_progress)
+                            .desired_width(ui.available_width())
+                            .show_percentage()
+                            .animate(true),
+                    );
+                });
+            return;
+        }
+
+        // 1c. Dropped file prompt when pages already exist
+        if let Some(paths) = self.pending_drop_paths.clone() {
+            egui::Area::new(egui::Id::new("drop_choice_backdrop"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 55),
+                    );
+                    ui.allocate_rect(screen, egui::Sense::click());
+                });
+
+            let mut choice: Option<ScanTarget> = None;
+            let mut cancel = false;
+
+            egui::Window::new("Open Dropped File")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(BG_CARD)
+                        .corner_radius(16.0)
+                        .inner_margin(18.0),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    let file_label = paths
+                        .first()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    ui.label(
+                        egui::RichText::new(format!("Open \"{file_label}\"?"))
+                            .strong()
+                            .size(14.5)
+                            .color(TEXT_DARK),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Replace your current document or add these pages at the end?",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = (ui.available_width() - 12.0) / 3.0;
+                        if ui
+                            .add(
+                                egui::Button::new("Cancel")
+                                    .corner_radius(16.0)
+                                    .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Replace").color(TEXT_DARK).strong(),
+                                )
+                                .fill(ACCENT_BLUE_TINT)
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(ScanTarget::ReplaceDocument);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+ Append")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ACCENT_BLUE)
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(btn_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(ScanTarget::AppendPage);
+                        }
+                    });
+                });
+
+            if cancel {
+                self.pending_drop_paths = None;
+            } else if let Some(target) = choice {
+                self.pending_drop_paths = None;
+                self.start_import(ctx.clone(), paths, target);
+            }
+            return;
+        }
+
         // 2. Print Page Modal Popup
         if !self.show_print_dialog {
             return;
@@ -2489,6 +2982,14 @@ impl AnyPrintApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.label("Click \"Scan Page\" on the right to preview it here.");
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Or drag & drop an existing PDF or image file anywhere in this window.",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
                             });
                         });
                     });
@@ -3167,6 +3668,12 @@ impl AnyPrintApp {
                                     .desired_width(130.0)
                                     .show_percentage(),
                             );
+                        } else if self.importing {
+                            ui.add(
+                                egui::ProgressBar::new(self.import_progress)
+                                    .desired_width(130.0)
+                                    .show_percentage(),
+                            );
                         } else {
                             ui.label(egui::RichText::new("Idle").size(12.0).color(TEXT_MUTED));
                         }
@@ -3174,11 +3681,76 @@ impl AnyPrintApp {
                 });
             });
     }
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let (is_hovering, dropped) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+
+        if is_hovering && !self.is_hardware_busy() {
+            egui::Area::new(egui::Id::new("drag_drop_overlay"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(22, 114, 230, 35),
+                    );
+                    let box_rect = screen.shrink(28.0);
+                    ui.painter().rect_stroke(
+                        box_rect,
+                        18.0,
+                        egui::Stroke::new(3.0_f32, ACCENT_BLUE),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.5_f32, ACCENT_BLUE))
+                                .corner_radius(16.0)
+                                .inner_margin(egui::Margin::symmetric(24, 16))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Drop PDF or Image to open in AnyPrint",
+                                        )
+                                        .strong()
+                                        .size(18.0)
+                                        .color(ACCENT_BLUE),
+                                    );
+                                });
+                        });
+                    });
+                });
+        }
+
+        if !dropped.is_empty() && !self.is_hardware_busy() {
+            let paths: Vec<std::path::PathBuf> = dropped
+                .into_iter()
+                .filter_map(|f| f.path)
+                .filter(|p| is_supported_import_file(p))
+                .collect();
+
+            if paths.is_empty() {
+                self.error_banner = Some(
+                    "Unsupported file dropped. Please drop a PDF, PNG, JPG, BMP, or TIFF file."
+                        .to_owned(),
+                );
+                self.status_message = "Unsupported file type.".to_owned();
+            } else if self.pages.is_empty() {
+                self.start_import(ctx.clone(), paths, ScanTarget::ReplaceDocument);
+            } else {
+                self.pending_drop_paths = Some(paths);
+            }
+        }
+    }
 }
 
 impl eframe::App for AnyPrintApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+        self.handle_drag_and_drop(ctx);
         self.draw_menu_bar(ctx);
         self.draw_status_bar(ctx);
         self.draw_left_rail(ctx);
