@@ -9,9 +9,17 @@ mod scanner;
 mod settings;
 mod ui;
 
+use crate::import::is_supported_import_file;
 use crate::ui::AnyPrintApp;
+use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    let startup_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file() && is_supported_import_file(p))
+        .collect();
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AnyPrint")
         .with_inner_size([1180.0, 790.0])
@@ -29,6 +37,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AnyPrint",
         native_options,
-        Box::new(|cc| Ok(Box::new(AnyPrintApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(AnyPrintApp::new(cc, startup_paths)))),
     )
 }

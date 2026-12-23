@@ -142,6 +142,7 @@ pub struct AnyPrintApp {
     import_progress: f32,
     import_stage_text: String,
     pending_drop_paths: Option<Vec<std::path::PathBuf>>,
+    pending_startup_paths: Vec<std::path::PathBuf>,
 
     active_view: RailView,
     recent_scans: Vec<RecentScanEntry>,
@@ -175,7 +176,7 @@ pub struct AnyPrintApp {
 }
 
 impl AnyPrintApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_paths: Vec<std::path::PathBuf>) -> Self {
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = BG_CANVAS;
         visuals.window_fill = BG_CARD;
@@ -253,6 +254,7 @@ impl AnyPrintApp {
             import_progress: 0.0,
             import_stage_text: String::new(),
             pending_drop_paths: None,
+            pending_startup_paths: startup_paths,
             active_view: RailView::Workspace,
             recent_scans: Vec::new(),
             app_logo,
@@ -735,6 +737,11 @@ impl AnyPrintApp {
                     } else {
                         self.error_banner = Some(errors.join("\n"));
                         self.status_message = "Device check completed with warnings.".to_owned();
+                    }
+
+                    if !self.pending_startup_paths.is_empty() {
+                        let paths = std::mem::take(&mut self.pending_startup_paths);
+                        self.start_import(ctx.clone(), paths, ScanTarget::ReplaceDocument);
                     }
                 }
                 WorkerEvent::ScanProgress { progress, message } => {
@@ -3215,6 +3222,17 @@ impl AnyPrintApp {
                         }
                     }
                 } else {
+                    let empty_resp = ui
+                        .interact(
+                            canvas_rect,
+                            egui::Id::new("empty_canvas_open_target"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("Double-click to open a PDF or image file");
+                    if empty_resp.double_clicked() {
+                        self.open_file_dialog(ctx.clone());
+                    }
+
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
@@ -3232,7 +3250,7 @@ impl AnyPrintApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Or drag & drop an existing PDF or image file anywhere in this window.",
+                                        "Or drag & drop, or double-click here to open a PDF or image file.",
                                     )
                                     .size(12.0)
                                     .color(TEXT_MUTED),
