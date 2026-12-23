@@ -104,6 +104,7 @@ struct PresetSlot {
     rotation_steps: u8,
     thumbnail: Option<egui::TextureHandle>,
     cropped_thumbnail: Option<egui::TextureHandle>,
+    cropped_landscape_thumbnail: Option<egui::TextureHandle>,
     source_label: String,
 }
 
@@ -420,15 +421,15 @@ impl AnyPrintApp {
         );
 
         let detected_crop = auto_crop_document(&proxy, rotation_steps);
-        let cropped = apply_geometry(
+        let cropped_dyn = apply_geometry(
             &proxy,
             &EditParams {
                 rotation_steps,
                 crop: detected_crop,
                 ..Default::default()
             },
-        )
-        .to_rgba8();
+        );
+        let cropped = cropped_dyn.to_rgba8();
         let cropped_color = egui::ColorImage::from_rgba_unmultiplied(
             [cropped.width() as usize, cropped.height() as usize],
             cropped.as_raw(),
@@ -439,12 +440,28 @@ impl AnyPrintApp {
             egui::TextureOptions::LINEAR,
         );
 
+        let cropped_landscape_tex = if cropped_dyn.height() > cropped_dyn.width() {
+            let rotated = cropped_dyn.rotate90().to_rgba8();
+            let lc = egui::ColorImage::from_rgba_unmultiplied(
+                [rotated.width() as usize, rotated.height() as usize],
+                rotated.as_raw(),
+            );
+            Some(ctx.load_texture(
+                format!("preset_slot_crop_land_{slot_id}_{rotation_steps}"),
+                lc,
+                egui::TextureOptions::LINEAR,
+            ))
+        } else {
+            None
+        };
+
         PresetSlot {
             image,
             dpi,
             rotation_steps: rotation_steps % 4,
             thumbnail: Some(tex),
             cropped_thumbnail: Some(cropped_tex),
+            cropped_landscape_thumbnail: cropped_landscape_tex,
             source_label,
         }
     }
@@ -4404,7 +4421,7 @@ impl AnyPrintApp {
 
                             let resp = frame.show(ui, |ui| {
                                 ui.style_mut().interaction.selectable_labels = false;
-                                ui.set_min_height(66.0);
+                                ui.set_min_height(76.0);
                                 ui.horizontal(|ui| {
                                     let (diag_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(38.0, 52.0),
@@ -4613,9 +4630,9 @@ impl AnyPrintApp {
                                             .inner_margin(12.0)
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
-                                                ui.set_min_height(152.0);
+                                                ui.set_min_height(184.0);
                                                 ui.vertical_centered(|ui| {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(16.0);
                                                     let (illus_rect, _) = ui.allocate_exact_size(
                                                         egui::vec2(140.0, 82.0),
                                                         egui::Sense::hover(),
@@ -4862,10 +4879,20 @@ impl AnyPrintApp {
                                          tag: &str,
                                          slot_num: u8| {
                                             if let Some(s) = slot {
+                                                let force_land = self.preset_kind
+                                                    == PresetKind::IdCardTwoSide
+                                                    && self.preset_auto_landscape;
                                                 let active_tex = if self.preset_auto_crop {
-                                                    s.cropped_thumbnail
-                                                        .as_ref()
-                                                        .or(s.thumbnail.as_ref())
+                                                    if force_land {
+                                                        s.cropped_landscape_thumbnail
+                                                            .as_ref()
+                                                            .or(s.cropped_thumbnail.as_ref())
+                                                            .or(s.thumbnail.as_ref())
+                                                    } else {
+                                                        s.cropped_thumbnail
+                                                            .as_ref()
+                                                            .or(s.thumbnail.as_ref())
+                                                    }
                                                 } else {
                                                     s.thumbnail.as_ref()
                                                 };
