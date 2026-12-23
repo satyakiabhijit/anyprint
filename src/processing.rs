@@ -231,8 +231,9 @@ pub fn make_preview_proxy(original: &DynamicImage, max_edge: u32) -> DynamicImag
     }
 }
 
-/// Automatically detects the document bounds on the scanner glass, ignoring outer scanner-lid
-/// edge shadows and isolated dust specks while preserving full document margins.
+/// Automatically detects the document bounds against a flatbed scanner background, ignoring
+/// scanner lid shading gradients, bezel shadow streaks, and isolated dust specks while
+/// preserving full document margins.
 pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect {
     let rotated = match rotation_steps % 4 {
         1 => source.rotate90(),
@@ -241,7 +242,7 @@ pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect
         _ => source.clone(),
     };
 
-    let small = make_preview_proxy(&rotated, 360).to_rgb8();
+    let small = make_preview_proxy(&rotated, 384).to_rgb8();
     let (w, h) = small.dimensions();
     if w < 32 || h < 32 {
         return CropRect::default();
@@ -258,113 +259,303 @@ pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect
         return CropRect::default();
     }
 
-    // Light 3x3 box blur on luma to suppress single-pixel scanner grain/dust.
-    let mut luma = vec![0i16; (w * h) as usize];
+    let len = (w * h) as usize;
+    let mut luma = vec![0i16; len];
+    let mut smooth_r = vec![0i16; len];
+    let mut smooth_g = vec![0i16; len];
+    let mut smooth_b = vec![0i16; len];
+
     for y in 0..h {
         for x in 0..w {
             let p = small.get_pixel(x, y).0;
-            let l = (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
-                .round() as i16;
-            luma[(y * w + x) as usize] = l;
+            let idx = (y * w + x) as usize;
+            luma[idx] =
+                (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
+                    .round() as i16;
+            smooth_r[idx] = i16::from(p[0]);
+            smooth_g[idx] = i16::from(p[1]);
+            smooth_b[idx] = i16::from(p[2]);
         }
     }
-    let mut smooth_luma = luma.clone();
+
+    // Light 3x3 average on RGB suppresses single-pixel scanner grain.
     for y in 1..(h - 1) {
         for x in 1..(w - 1) {
-            let mut sum = 0i32;
+            let mut sr = 0i32;
+            let mut sg = 0i32;
+            let mut sb = 0i32;
             for dy in -1..=1_i32 {
                 for dx in -1..=1_i32 {
                     let ny = (y as i32 + dy) as u32;
                     let nx = (x as i32 + dx) as u32;
-                    sum += i32::from(luma[(ny * w + nx) as usize]);
+                    let p = small.get_pixel(nx, ny).0;
+                    sr += i32::from(p[0]);
+                    sg += i32::from(p[1]);
+                    sb += i32::from(p[2]);
                 }
             }
-            smooth_luma[(y * w + x) as usize] = (sum / 9) as i16;
-        }
-    }
-
-    // Sample the 4 inner corner patches to estimate scanner-lid RGB background.
-    // Taking the 80th percentile brightest corner handles documents pressed against 1-2 glass edges.
-    let patch = ((w.min(h) as f32) * 0.05).round().max(4.0) as u32;
-    let corner_starts = [
-        (x0, y0),
-        (x1.saturating_sub(patch), y0),
-        (x0, y1.saturating_sub(patch)),
-        (x1.saturating_sub(patch), y1.saturating_sub(patch)),
-    ];
-    let mut corner_samples: Vec<(i16, i16, i16, i16)> = Vec::new();
-    for (cx, cy) in corner_starts {
-        let mut rs = Vec::new();
-        let mut gs = Vec::new();
-        let mut bs = Vec::new();
-        for y in cy..(cy + patch).min(y1) {
-            for x in cx..(cx + patch).min(x1) {
-                let p = small.get_pixel(x, y).0;
-                rs.push(i16::from(p[0]));
-                gs.push(i16::from(p[1]));
-                bs.push(i16::from(p[2]));
-            }
-        }
-        if !rs.is_empty() {
-            rs.sort_unstable();
-            gs.sort_unstable();
-            bs.sort_unstable();
-            let mid = rs.len() / 2;
-            let lum = (rs[mid] + gs[mid] + bs[mid]) / 3;
-            corner_samples.push((lum, rs[mid], gs[mid], bs[mid]));
-        }
-    }
-    corner_samples.sort_by_key(|c| c.0);
-    let (_, bg_r, bg_g, bg_b) = corner_samples
-        .get((corner_samples.len() * 3) / 4)
-        .copied()
-        .unwrap_or((248, 248, 248, 248));
-
-    let mut row_hits = vec![0u32; h as usize];
-    let mut col_hits = vec![0u32; w as usize];
-
-    for y in (y0 + 1)..(y1 - 1) {
-        for x in (x0 + 1)..(x1 - 1) {
-            let p = small.get_pixel(x, y).0;
-            let color_dist = (i16::from(p[0]) - bg_r).abs()
-                + (i16::from(p[1]) - bg_g).abs()
-                + (i16::from(p[2]) - bg_b).abs();
-
             let idx = (y * w + x) as usize;
-            let gx = (smooth_luma[idx + 1] - smooth_luma[idx - 1]).abs();
-            let gy = (smooth_luma[idx + w as usize] - smooth_luma[idx - w as usize]).abs();
-            let edge = gx + gy;
-
-            if color_dist > 24 || edge > 18 {
-                row_hits[y as usize] += 1;
-                col_hits[x as usize] += 1;
-            }
+            smooth_r[idx] = (sr / 9) as i16;
+            smooth_g[idx] = (sg / 9) as i16;
+            smooth_b[idx] = (sb / 9) as i16;
         }
     }
+
+    // Build an 8x8 coarse background surface of the scanner glass to handle uneven lid lighting.
+    let bg_grid =
+        estimate_glass_background_grid(w, &smooth_r, &smooth_g, &smooth_b, &luma, x0, y0, x1, y1);
 
     let inner_w = (x1 - x0) as f32;
     let inner_h = (y1 - y0) as f32;
-    let min_row_hits = (inner_w * 0.025).max(4.0) as u32;
-    let min_col_hits = (inner_h * 0.025).max(4.0) as u32;
+    let mut raw_fg = vec![0u8; len];
+    let wu = w as usize;
 
-    let Some((t, b)) = find_main_span(&row_hits, y0 as usize, y1 as usize, min_row_hits) else {
+    for y in (y0 + 1)..(y1 - 1) {
+        let fy = ((y - y0) as f32 / inner_h) * (BG_GRID_N as f32) - 0.5;
+        let gy0 = (fy.floor() as isize).clamp(0, BG_GRID_N as isize - 1) as usize;
+        let gy1 = (gy0 + 1).min(BG_GRID_N - 1);
+        let wy = (fy - gy0 as f32).clamp(0.0, 1.0);
+
+        for x in (x0 + 1)..(x1 - 1) {
+            let fx = ((x - x0) as f32 / inner_w) * (BG_GRID_N as f32) - 0.5;
+            let gx0 = (fx.floor() as isize).clamp(0, BG_GRID_N as isize - 1) as usize;
+            let gx1 = (gx0 + 1).min(BG_GRID_N - 1);
+            let wx = (fx - gx0 as f32).clamp(0.0, 1.0);
+
+            let c00 = bg_grid[gy0 * BG_GRID_N + gx0];
+            let c10 = bg_grid[gy0 * BG_GRID_N + gx1];
+            let c01 = bg_grid[gy1 * BG_GRID_N + gx0];
+            let c11 = bg_grid[gy1 * BG_GRID_N + gx1];
+
+            let bg_r = bilerp_i16(c00.0, c10.0, c01.0, c11.0, wx, wy);
+            let bg_g = bilerp_i16(c00.1, c10.1, c01.1, c11.1, wx, wy);
+            let bg_b = bilerp_i16(c00.2, c10.2, c01.2, c11.2, wx, wy);
+            let bg_chroma = bg_r.max(bg_g).max(bg_b) - bg_r.min(bg_g).min(bg_b);
+
+            let idx = (y * w + x) as usize;
+            let pr = smooth_r[idx];
+            let pg = smooth_g[idx];
+            let pb = smooth_b[idx];
+            let color_dist = (pr - bg_r).abs() + (pg - bg_g).abs() + (pb - bg_b).abs();
+            let p_chroma = pr.max(pg).max(pb) - pr.min(pg).min(pb);
+            let chroma_diff = (p_chroma - bg_chroma).abs();
+
+            // Sobel gradient on raw luma detects thin white-on-white card borders.
+            let l_tl = luma[idx - wu - 1];
+            let l_tm = luma[idx - wu];
+            let l_tr = luma[idx - wu + 1];
+            let l_ml = luma[idx - 1];
+            let l_mr = luma[idx + 1];
+            let l_bl = luma[idx + wu - 1];
+            let l_bm = luma[idx + wu];
+            let l_br = luma[idx + wu + 1];
+            let sx = (-l_tl + l_tr - 2 * l_ml + 2 * l_mr - l_bl + l_br).abs() / 4;
+            let sy = (-l_tl - 2 * l_tm - l_tr + l_bl + 2 * l_bm + l_br).abs() / 4;
+            let sobel = sx + sy;
+
+            if color_dist > 34 || chroma_diff > 16 || sobel > 18 {
+                raw_fg[idx] = 1;
+            }
+        }
+    }
+
+    // Remove isolated dust specks (require at least 3 active pixels in a 3x3 neighborhood).
+    let mut clean_fg = vec![0u8; len];
+    for y in (y0 + 1)..(y1 - 1) {
+        for x in (x0 + 1)..(x1 - 1) {
+            let idx = (y * w + x) as usize;
+            if raw_fg[idx] == 0 {
+                continue;
+            }
+            let count = raw_fg[idx - wu - 1]
+                + raw_fg[idx - wu]
+                + raw_fg[idx - wu + 1]
+                + raw_fg[idx - 1]
+                + raw_fg[idx]
+                + raw_fg[idx + 1]
+                + raw_fg[idx + wu - 1]
+                + raw_fg[idx + wu]
+                + raw_fg[idx + wu + 1];
+            if count >= 3 {
+                clean_fg[idx] = 1;
+            }
+        }
+    }
+
+    // Dilate slightly to group nearby text/lines/borders into coherent regions.
+    let rx = (w / 60).clamp(3, 6) as i32;
+    let ry = (h / 60).clamp(3, 6) as i32;
+    let mut horiz = vec![0u8; len];
+    for y in y0..y1 {
+        let row_off = (y * w) as usize;
+        for x in x0..x1 {
+            let a = (x as i32 - rx).max(x0 as i32) as u32;
+            let b = (x as i32 + rx).min(x1 as i32 - 1) as u32;
+            let mut active = 0u8;
+            for xx in a..=b {
+                if clean_fg[row_off + xx as usize] != 0 {
+                    active = 1;
+                    break;
+                }
+            }
+            horiz[row_off + x as usize] = active;
+        }
+    }
+    let mut dilated = vec![0u8; len];
+    for y in y0..y1 {
+        let a = (y as i32 - ry).max(y0 as i32) as u32;
+        let b = (y as i32 + ry).min(y1 as i32 - 1) as u32;
+        for x in x0..x1 {
+            let mut active = 0u8;
+            for yy in a..=b {
+                if horiz[(yy * w + x) as usize] != 0 {
+                    active = 1;
+                    break;
+                }
+            }
+            dilated[(y * w + x) as usize] = active;
+        }
+    }
+
+    // Connected components over the dilated foreground, keeping tight bounds of `clean_fg`.
+    #[derive(Clone, Copy)]
+    struct Component {
+        min_x: u32,
+        min_y: u32,
+        max_x: u32,
+        max_y: u32,
+        raw_pixels: u32,
+    }
+
+    let mut visited = vec![0u8; len];
+    let mut queue = Vec::new();
+    let mut comps: Vec<Component> = Vec::new();
+
+    for sy in y0..y1 {
+        for sx in x0..x1 {
+            let start_idx = (sy * w + sx) as usize;
+            if dilated[start_idx] == 0 || visited[start_idx] != 0 {
+                continue;
+            }
+            visited[start_idx] = 1;
+            queue.clear();
+            queue.push((sx, sy));
+
+            let mut comp = Component {
+                min_x: u32::MAX,
+                min_y: u32::MAX,
+                max_x: 0,
+                max_y: 0,
+                raw_pixels: 0,
+            };
+
+            let mut q_head = 0usize;
+            while q_head < queue.len() {
+                let (cx, cy) = queue[q_head];
+                q_head += 1;
+                let cidx = (cy * w + cx) as usize;
+                if clean_fg[cidx] != 0 {
+                    comp.raw_pixels += 1;
+                    comp.min_x = comp.min_x.min(cx);
+                    comp.min_y = comp.min_y.min(cy);
+                    comp.max_x = comp.max_x.max(cx);
+                    comp.max_y = comp.max_y.max(cy);
+                }
+
+                let nx0 = cx.saturating_sub(1).max(x0);
+                let nx1 = (cx + 1).min(x1 - 1);
+                let ny0 = cy.saturating_sub(1).max(y0);
+                let ny1 = (cy + 1).min(y1 - 1);
+                for ny in ny0..=ny1 {
+                    for nx in nx0..=nx1 {
+                        let nidx = (ny * w + nx) as usize;
+                        if dilated[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            queue.push((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            if comp.raw_pixels > 0 {
+                comps.push(comp);
+            }
+        }
+    }
+
+    let Some(max_raw) = comps.iter().map(|c| c.raw_pixels).max() else {
         return CropRect::default();
     };
-    let Some((l, r)) = find_main_span(&col_hits, x0 as usize, x1 as usize, min_col_hits) else {
-        return CropRect::default();
-    };
-
-    if r <= l + 14 || b <= t + 14 {
+    let min_dust_pixels = (w * h / 1200).max(16);
+    if max_raw < min_dust_pixels {
         return CropRect::default();
     }
 
-    // Add 2.0% safety padding so outer borders and slight page skew are preserved.
-    let pad = 0.020_f32;
+    let edge_band_x = ((w as f32 * 0.05).round() as u32).max(4);
+    let edge_band_y = ((h as f32 * 0.05).round() as u32).max(4);
+    let thin_w = ((w as f32 * 0.04).round() as u32).max(3);
+    let thin_h = ((h as f32 * 0.04).round() as u32).max(3);
+
+    let mut l = u32::MAX;
+    let mut t = u32::MAX;
+    let mut r = 0u32;
+    let mut b = 0u32;
+    let mut kept = 0usize;
+
+    for comp in &comps {
+        if comp.raw_pixels < min_dust_pixels || comp.raw_pixels.saturating_mul(25) < max_raw {
+            continue;
+        }
+        let cw = comp.max_x.saturating_sub(comp.min_x) + 1;
+        let ch = comp.max_y.saturating_sub(comp.min_y) + 1;
+        let hugs_edge_x =
+            (comp.min_x <= x0 + edge_band_x || comp.max_x + edge_band_x >= x1) && cw <= thin_w;
+        let hugs_edge_y =
+            (comp.min_y <= y0 + edge_band_y || comp.max_y + edge_band_y >= y1) && ch <= thin_h;
+        if (hugs_edge_x || hugs_edge_y) && comp.raw_pixels.saturating_mul(5) < max_raw {
+            continue;
+        }
+
+        l = l.min(comp.min_x);
+        t = t.min(comp.min_y);
+        r = r.max(comp.max_x);
+        b = b.max(comp.max_y);
+        kept += 1;
+    }
+
+    if kept == 0 || r <= l + 14 || b <= t + 14 {
+        return CropRect::default();
+    }
+
+    // Snap flush edges back to 0.0 / 1.0 when a document touches the excluded bezel border,
+    // otherwise apply a tight 1.2% safety pad around the detected document bounds.
+    let pad = 0.012_f32;
+    let left = if l <= x0 + 2 {
+        0.0
+    } else {
+        (l as f32 / w as f32) - pad
+    };
+    let top = if t <= y0 + 2 {
+        0.0
+    } else {
+        (t as f32 / h as f32) - pad
+    };
+    let right = if r + 3 >= x1 {
+        1.0
+    } else {
+        ((r + 1) as f32 / w as f32) + pad
+    };
+    let bottom = if b + 3 >= y1 {
+        1.0
+    } else {
+        ((b + 1) as f32 / h as f32) + pad
+    };
+
     let crop = CropRect {
-        left: (l as f32 / w as f32) - pad,
-        top: (t as f32 / h as f32) - pad,
-        right: ((r + 1) as f32 / w as f32) + pad,
-        bottom: ((b + 1) as f32 / h as f32) + pad,
+        left,
+        top,
+        right,
+        bottom,
     }
     .sanitized();
 
@@ -376,66 +567,160 @@ pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect
     crop
 }
 
-/// Finds the primary contiguous document span along an axis, skipping thin isolated
-/// scanner-lid shadow streaks near the edges separated by a clean gap.
-fn find_main_span(
-    hits: &[u32],
-    start: usize,
-    end: usize,
-    threshold: u32,
-) -> Option<(usize, usize)> {
-    let len = end.saturating_sub(start);
-    if len < 10 {
-        return None;
+const BG_GRID_N: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_glass_background_grid(
+    w: u32,
+    smooth_r: &[i16],
+    smooth_g: &[i16],
+    smooth_b: &[i16],
+    luma: &[i16],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> Vec<(i16, i16, i16)> {
+    #[derive(Clone, Copy)]
+    struct CellStat {
+        luma: i16,
+        range: i16,
+        chroma: i16,
+        rgb: (i16, i16, i16),
     }
 
-    // Allow small internal blank-line gaps (up to 4% of axis length) inside a document.
-    let max_gap = (len as f32 * 0.04).round().max(4.0) as usize;
-    let mut spans: Vec<(usize, usize, u32)> = Vec::new();
-    let mut cur_start: Option<usize> = None;
-    let mut last_active = 0usize;
-    let mut total_hits = 0u32;
+    let mut stats: Vec<CellStat> = Vec::with_capacity(BG_GRID_N * BG_GRID_N);
+    let iw = x1 - x0;
+    let ih = y1 - y0;
 
-    for (i, &h) in hits.iter().enumerate().take(end).skip(start) {
-        if h >= threshold {
-            if cur_start.is_none() {
-                cur_start = Some(i);
-                total_hits = 0;
+    for gy in 0..BG_GRID_N {
+        let cy0 = y0 + (gy as u32 * ih) / BG_GRID_N as u32;
+        let cy1 = y0 + ((gy + 1) as u32 * ih) / BG_GRID_N as u32;
+        for gx in 0..BG_GRID_N {
+            let cx0 = x0 + (gx as u32 * iw) / BG_GRID_N as u32;
+            let cx1 = x0 + ((gx + 1) as u32 * iw) / BG_GRID_N as u32;
+
+            let mut ls = Vec::new();
+            let mut rs = Vec::new();
+            let mut gs = Vec::new();
+            let mut bs = Vec::new();
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    let idx = (y * w + x) as usize;
+                    ls.push(luma[idx]);
+                    rs.push(smooth_r[idx]);
+                    gs.push(smooth_g[idx]);
+                    bs.push(smooth_b[idx]);
+                }
             }
-            last_active = i;
-            total_hits = total_hits.saturating_add(h);
-        } else if let Some(s) = cur_start {
-            if i - last_active > max_gap {
-                spans.push((s, last_active, total_hits));
-                cur_start = None;
+
+            if ls.is_empty() {
+                stats.push(CellStat {
+                    luma: 248,
+                    range: 255,
+                    chroma: 255,
+                    rgb: (248, 248, 248),
+                });
+                continue;
+            }
+
+            ls.sort_unstable();
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let n = ls.len();
+            let p15 = ls[n * 15 / 100];
+            let p85 = ls[(n * 85 / 100).min(n - 1)];
+            let mid = n / 2;
+            let rgb = (rs[mid], gs[mid], bs[mid]);
+            let chroma = rgb.0.max(rgb.1).max(rgb.2) - rgb.0.min(rgb.1).min(rgb.2);
+            stats.push(CellStat {
+                luma: ls[mid],
+                range: p85 - p15,
+                chroma,
+                rgb,
+            });
+        }
+    }
+
+    let mut flat: Vec<CellStat> = stats
+        .iter()
+        .copied()
+        .filter(|s| s.range <= 18 && s.chroma <= 22)
+        .collect();
+    flat.sort_by_key(|s| s.luma);
+
+    let global = if !flat.is_empty() {
+        flat[(flat.len() * 4) / 5]
+    } else {
+        let mut by_luma = stats.clone();
+        by_luma.sort_by_key(|s| s.luma);
+        by_luma
+            .get((by_luma.len() * 4) / 5)
+            .copied()
+            .unwrap_or(CellStat {
+                luma: 248,
+                range: 0,
+                chroma: 0,
+                rgb: (248, 248, 248),
+            })
+    };
+
+    let mut valid = [false; BG_GRID_N * BG_GRID_N];
+    let mut grid = vec![global.rgb; BG_GRID_N * BG_GRID_N];
+    for (i, s) in stats.iter().enumerate() {
+        if s.range <= 18 && s.chroma <= 22 && (s.luma - global.luma).abs() <= 22 {
+            valid[i] = true;
+            grid[i] = s.rgb;
+        }
+    }
+
+    // Interpolate background values for cells covered by the document from valid glass cells.
+    if valid.iter().any(|&v| v) {
+        let raw_grid = grid.clone();
+        for gy in 0..BG_GRID_N {
+            for gx in 0..BG_GRID_N {
+                let idx = gy * BG_GRID_N + gx;
+                if valid[idx] {
+                    continue;
+                }
+                let mut wr = 0.0_f32;
+                let mut wg = 0.0_f32;
+                let mut wb = 0.0_f32;
+                let mut wsum = 0.0_f32;
+                for ny in 0..BG_GRID_N {
+                    for nx in 0..BG_GRID_N {
+                        let nidx = ny * BG_GRID_N + nx;
+                        if !valid[nidx] {
+                            continue;
+                        }
+                        let dx = gx as f32 - nx as f32;
+                        let dy = gy as f32 - ny as f32;
+                        let weight = 1.0 / (dx * dx + dy * dy + 0.5);
+                        wr += f32::from(raw_grid[nidx].0) * weight;
+                        wg += f32::from(raw_grid[nidx].1) * weight;
+                        wb += f32::from(raw_grid[nidx].2) * weight;
+                        wsum += weight;
+                    }
+                }
+                if wsum > 0.0 {
+                    grid[idx] = (
+                        (wr / wsum).round() as i16,
+                        (wg / wsum).round() as i16,
+                        (wb / wsum).round() as i16,
+                    );
+                }
             }
         }
     }
-    if let Some(s) = cur_start {
-        spans.push((s, last_active, total_hits));
-    }
 
-    if spans.is_empty() {
-        return None;
-    }
+    grid
+}
 
-    // Keep spans that are substantial parts of the document (>= 6% thick and >= 20% of main body mass)
-    // so thin scanner-lid shadow streaks separated by white glass are discarded.
-    let max_mass = spans.iter().map(|s| s.2).max().unwrap_or(0);
-    let min_span_thickness = (len as f32 * 0.06).max(6.0) as usize;
-
-    let significant: Vec<(usize, usize)> = spans
-        .into_iter()
-        .filter(|&(s, e, mass)| {
-            let thick = e.saturating_sub(s) + 1;
-            thick >= min_span_thickness && mass.saturating_mul(5) >= max_mass
-        })
-        .map(|(s, e, _)| (s, e))
-        .collect();
-
-    let first = significant.first()?.0;
-    let last = significant.last()?.1;
-    Some((first, last))
+fn bilerp_i16(c00: i16, c10: i16, c01: i16, c11: i16, wx: f32, wy: f32) -> i16 {
+    let top = f32::from(c00) * (1.0 - wx) + f32::from(c10) * wx;
+    let bot = f32::from(c01) * (1.0 - wx) + f32::from(c11) * wx;
+    (top * (1.0 - wy) + bot * wy).round() as i16
 }
 
 /// Applies geometry (rotation + 4-corner perspective warp or axis-aligned crop) only.
@@ -1097,6 +1382,92 @@ mod tests {
         let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(160, 200, Rgb([230, 230, 230])));
         let crop = auto_crop_document(&orig, 0);
         assert!(crop.is_full());
+    }
+
+    #[test]
+    fn auto_crop_detects_small_id_card_on_uneven_glass_with_dust() {
+        let (w, h) = (240u32, 340u32);
+        let mut img = RgbImage::new(w, h);
+        // Simulate uneven scanner lid shading (255 at top-right sloping to 238 at bottom-left)
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = 1.0 - (y as f32 / h as f32);
+                let v = (238.0 + 17.0 * (0.5 * fx + 0.5 * fy)).round() as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // Scatter small 2x2 dust specks on empty bottom-left glass
+        for &(dx, dy) in &[(40u32, 260u32), (95, 295), (150, 250), (30, 180)] {
+            for y in dy..dy + 2 {
+                for x in dx..dx + 2 {
+                    img.put_pixel(x, y, Rgb([140, 140, 140]));
+                }
+            }
+        }
+        // Place a laminated ID card in top-right [115..225, 22..162]
+        for y in 22..162 {
+            for x in 115..225 {
+                let is_rim = !(120..220).contains(&x) || !(27..157).contains(&y);
+                if is_rim {
+                    img.put_pixel(x, y, Rgb([218, 220, 219]));
+                } else {
+                    img.put_pixel(x, y, Rgb([150, 180, 205]));
+                }
+            }
+        }
+
+        let orig = DynamicImage::ImageRgb8(img);
+        let crop = auto_crop_document(&orig, 0);
+
+        assert!(
+            crop.left > 0.42 && crop.left < 0.52,
+            "expected left crop tight around ID card (~0.47), got {}",
+            crop.left
+        );
+        assert!(
+            crop.right > 0.90,
+            "expected right crop around ~0.95, got {}",
+            crop.right
+        );
+        assert!(
+            crop.top < 0.10,
+            "expected top crop near ~0.05, got {}",
+            crop.top
+        );
+        assert!(
+            crop.bottom < 0.53 && crop.bottom > 0.44,
+            "expected bottom crop tight around ID card (~0.49), got {}",
+            crop.bottom
+        );
+    }
+
+    #[test]
+    fn auto_crop_includes_multi_block_document_with_white_gaps() {
+        let mut img = RgbImage::from_pixel(200, 280, Rgb([250, 250, 250]));
+        // Header block [40..160, 30..65]
+        for y in 30..65 {
+            for x in 40..160 {
+                img.put_pixel(x, y, Rgb([195, 195, 195]));
+            }
+        }
+        // Main body block [40..160, 95..210] separated by white margin
+        for y in 95..210 {
+            for x in 40..160 {
+                img.put_pixel(x, y, Rgb([195, 195, 195]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let crop = auto_crop_document(&orig, 0);
+
+        assert!(crop.top < 0.13, "header should be kept, top={}", crop.top);
+        assert!(
+            crop.bottom > 0.72 && crop.bottom < 0.82,
+            "body bottom should be kept, bottom={}",
+            crop.bottom
+        );
+        assert!(crop.left > 0.15 && crop.left < 0.24);
+        assert!(crop.right > 0.76 && crop.right < 0.85);
     }
 
     #[test]
