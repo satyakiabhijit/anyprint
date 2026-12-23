@@ -123,6 +123,10 @@ fn default_copies() -> u16 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent user settings saved between sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -144,6 +148,8 @@ pub struct AppSettings {
     pub print_quality: PrintQuality,
     #[serde(default)]
     pub print_scaling: PrintScaling,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -159,6 +165,7 @@ impl Default for AppSettings {
             print_color: PrintColorMode::default(),
             print_quality: PrintQuality::default(),
             print_scaling: PrintScaling::default(),
+            auto_check_updates: true,
         }
     }
 }

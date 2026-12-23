@@ -15,6 +15,9 @@ use crate::settings::{
     AppSettings, DocumentPreset, PaperSize, PrintColorMode, PrintQuality, PrintScaling,
     ScanColorMode, ScanDpi,
 };
+use crate::updater::{
+    check_for_updates, download_and_launch_update, ReleaseInfo, UpdateCheckOutcome, CURRENT_VERSION,
+};
 use eframe::egui;
 use image::DynamicImage;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -56,6 +59,16 @@ enum ScanTarget {
 enum PrintScope {
     AllPages,
     CurrentPage,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { current_version: String },
+    Available(ReleaseInfo),
+    Downloading(String),
+    Error(String),
 }
 
 struct ScannedPage {
@@ -107,6 +120,14 @@ enum WorkerEvent {
         generation: u64,
         edited_rgba: image::RgbaImage,
         original_rgba: image::RgbaImage,
+    },
+    UpdateChecked {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, AppError>,
+    },
+    UpdateReadyToRestart {
+        version: String,
+        result: Result<(), AppError>,
     },
 }
 
@@ -169,6 +190,7 @@ pub struct AnyPrintApp {
 
     status_message: String,
     error_banner: Option<String>,
+    update_state: UpdateState,
 
     event_tx: Sender<WorkerEvent>,
     event_rx: Receiver<WorkerEvent>,
@@ -276,12 +298,50 @@ impl AnyPrintApp {
             print_scope: PrintScope::AllPages,
             status_message: "Detecting scanner and printer...".to_owned(),
             error_banner: None,
+            update_state: UpdateState::Idle,
             event_tx,
             event_rx,
             edit_tx,
         };
         app.refresh_devices(cc.egui_ctx.clone());
+        if app.settings.auto_check_updates {
+            app.start_update_check(cc.egui_ctx.clone(), true);
+        }
         app
+    }
+
+    fn start_update_check(&mut self, ctx: egui::Context, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        if !silent {
+            self.status_message = "Checking GitHub for updates...".to_owned();
+        }
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let result = check_for_updates();
+            let _ = tx.send(WorkerEvent::UpdateChecked { silent, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_install(&mut self, ctx: egui::Context, release: ReleaseInfo) {
+        if matches!(self.update_state, UpdateState::Downloading(_)) {
+            return;
+        }
+        let version = release.tag_name.clone();
+        self.update_state = UpdateState::Downloading(version.clone());
+        self.status_message = format!("Downloading update {version}...");
+        let tx = self.event_tx.clone();
+        thread::spawn(move || {
+            let result = download_and_launch_update(&release);
+            let _ = tx.send(WorkerEvent::UpdateReadyToRestart { version, result });
+            ctx.request_repaint();
+        });
     }
 
     fn is_hardware_busy(&self) -> bool {
@@ -946,6 +1006,42 @@ impl AnyPrintApp {
                         egui::TextureOptions::LINEAR,
                     ));
                 }
+                WorkerEvent::UpdateChecked { silent, result } => match result {
+                    Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                        self.update_state = UpdateState::UpToDate {
+                            current_version: current_version.clone(),
+                        };
+                        if !silent {
+                            self.status_message =
+                                format!("AnyPrint v{current_version} is up to date.");
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::Available(info)) => {
+                        self.status_message =
+                            format!("Update {} available in Default Settings.", info.tag_name);
+                        self.update_state = UpdateState::Available(info);
+                    }
+                    Err(e) => {
+                        if silent {
+                            self.update_state = UpdateState::Idle;
+                        } else {
+                            let msg = e.to_string();
+                            self.update_state = UpdateState::Error(msg);
+                            self.status_message = "Update check failed.".to_owned();
+                        }
+                    }
+                },
+                WorkerEvent::UpdateReadyToRestart { version, result } => match result {
+                    Ok(()) => {
+                        self.status_message =
+                            format!("Installing {version} and restarting AnyPrint...");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.update_state = UpdateState::Error(e.to_string());
+                        self.status_message = "Update download failed.".to_owned();
+                    }
+                },
             }
         }
     }
@@ -1366,7 +1462,33 @@ impl AnyPrintApp {
                             ui.close_menu();
                             self.active_view = RailView::Help;
                         }
+                        if ui.button("Check for Updates...").clicked() {
+                            ui.close_menu();
+                            self.active_view = RailView::Settings;
+                            self.start_update_check(ctx.clone(), false);
+                        }
                     });
+
+                    if let UpdateState::Available(ref rel) = self.update_state {
+                        let tag = rel.tag_name.clone();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Update {tag} Available"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_GREEN)
+                                    .corner_radius(12.0),
+                                )
+                                .clicked()
+                            {
+                                self.active_view = RailView::Settings;
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -1445,6 +1567,16 @@ impl AnyPrintApp {
                             RailView::Recent => Self::paint_clock_icon(ui.painter(), rect, fg),
                             RailView::Settings => Self::paint_settings_icon(ui.painter(), rect, fg),
                             RailView::Help => Self::paint_info_icon(ui.painter(), rect, fg),
+                        }
+
+                        if view == RailView::Settings
+                            && matches!(self.update_state, UpdateState::Available(_))
+                        {
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.right() - 7.0, rect.top() + 7.0),
+                                4.5,
+                                ACCENT_GREEN,
+                            );
                         }
 
                         if resp.on_hover_text(tooltip).clicked() {
@@ -3818,6 +3950,158 @@ impl AnyPrintApp {
                                     }
                                 }
                             });
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Card 3: App Updates (GitHub Releases)
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("App Updates")
+                                        .strong()
+                                        .size(15.0)
+                                        .color(TEXT_DARK),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Current: v{CURRENT_VERSION}"
+                                            ))
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.auto_check_updates,
+                                    "Automatically check GitHub for updates on startup",
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+
+                            ui.add_space(8.0);
+                            let busy_updating = matches!(
+                                self.update_state,
+                                UpdateState::Checking | UpdateState::Downloading(_)
+                            );
+                            let mut trigger_check = false;
+                            let mut trigger_install: Option<ReleaseInfo> = None;
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !busy_updating,
+                                        egui::Button::new("Check for Updates")
+                                            .corner_radius(16.0)
+                                            .min_size(egui::vec2(145.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_check = true;
+                                }
+
+                                match &self.update_state {
+                                    UpdateState::Idle => {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Checks GitHub Releases for newer builds.",
+                                            )
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    UpdateState::Checking => {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("Checking GitHub for updates...")
+                                                .size(12.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    UpdateState::UpToDate { current_version } => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Up to date (v{current_version} is the latest)."
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT_GREEN),
+                                        );
+                                    }
+                                    UpdateState::Available(rel) => {
+                                        let install_btn = egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "Update to {}",
+                                                rel.tag_name
+                                            ))
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                        )
+                                        .fill(ACCENT_GREEN)
+                                        .corner_radius(16.0)
+                                        .min_size(egui::vec2(150.0, 32.0));
+                                        if ui.add(install_btn).clicked() {
+                                            trigger_install = Some(rel.clone());
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "New release {} ready!",
+                                                rel.tag_name
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT_BLUE),
+                                        );
+                                    }
+                                    UpdateState::Downloading(ver) => {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Downloading {ver} and restarting..."
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT_BLUE),
+                                        );
+                                    }
+                                    UpdateState::Error(msg) => {
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .size(12.0)
+                                                .color(egui::Color32::from_rgb(185, 45, 45)),
+                                        );
+                                    }
+                                }
+                            });
+
+                            if let UpdateState::Available(rel) = &self.update_state {
+                                if !rel.notes.is_empty() {
+                                    ui.add_space(6.0);
+                                    let summary: String =
+                                        rel.notes.chars().take(240).collect();
+                                    ui.label(
+                                        egui::RichText::new(summary)
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            }
+
+                            if trigger_check {
+                                self.start_update_check(ctx.clone(), false);
+                            }
+                            if let Some(rel) = trigger_install {
+                                self.start_update_install(ctx.clone(), rel);
+                            }
                         });
 
                         ui.add_space(12.0);

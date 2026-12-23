@@ -8,6 +8,7 @@ mod processing;
 mod scanner;
 mod settings;
 mod ui;
+mod updater;
 
 use crate::import::is_supported_import_file;
 use crate::ui::AnyPrintApp;
