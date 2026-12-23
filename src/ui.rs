@@ -103,6 +103,7 @@ struct PresetSlot {
     dpi: u32,
     rotation_steps: u8,
     thumbnail: Option<egui::TextureHandle>,
+    cropped_thumbnail: Option<egui::TextureHandle>,
     source_label: String,
 }
 
@@ -399,7 +400,7 @@ impl AnyPrintApp {
         rotation_steps: u8,
         source_label: String,
     ) -> PresetSlot {
-        let proxy = make_preview_proxy(&image, 260);
+        let proxy = make_preview_proxy(&image, 360);
         let oriented = apply_geometry(
             &proxy,
             &EditParams {
@@ -417,11 +418,33 @@ impl AnyPrintApp {
             color_img,
             egui::TextureOptions::LINEAR,
         );
+
+        let detected_crop = auto_crop_document(&proxy, rotation_steps);
+        let cropped = apply_geometry(
+            &proxy,
+            &EditParams {
+                rotation_steps,
+                crop: detected_crop,
+                ..Default::default()
+            },
+        )
+        .to_rgba8();
+        let cropped_color = egui::ColorImage::from_rgba_unmultiplied(
+            [cropped.width() as usize, cropped.height() as usize],
+            cropped.as_raw(),
+        );
+        let cropped_tex = ctx.load_texture(
+            format!("preset_slot_crop_{slot_id}_{rotation_steps}"),
+            cropped_color,
+            egui::TextureOptions::LINEAR,
+        );
+
         PresetSlot {
             image,
             dpi,
             rotation_steps: rotation_steps % 4,
             thumbnail: Some(tex),
+            cropped_thumbnail: Some(cropped_tex),
             source_label,
         }
     }
@@ -4150,6 +4173,129 @@ impl AnyPrintApp {
             });
     }
 
+    fn paint_preset_side_illustration(
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        kind: PresetKind,
+        slot_num: u8,
+        accent: egui::Color32,
+    ) {
+        let card_rect = match kind {
+            PresetKind::IdCardTwoSide => {
+                egui::Rect::from_center_size(rect.center(), egui::vec2(106.0, 66.0))
+            }
+            PresetKind::BigAadhaarColumns => {
+                egui::Rect::from_center_size(rect.center(), egui::vec2(54.0, 76.0))
+            }
+        };
+
+        painter.rect_filled(
+            card_rect.translate(egui::vec2(0.0, 2.0)),
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 18),
+        );
+        painter.rect_filled(card_rect, 6.0, BG_CARD);
+        painter.rect_stroke(
+            card_rect,
+            6.0,
+            egui::Stroke::new(1.2_f32, accent.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+
+        let muted_bar = egui::Color32::from_rgb(203, 213, 225);
+        let soft_accent = accent.gamma_multiply(0.22);
+
+        match kind {
+            PresetKind::IdCardTwoSide => {
+                // Top header bar
+                let hdr = egui::Rect::from_min_max(
+                    card_rect.min + egui::vec2(6.0, 6.0),
+                    egui::pos2(card_rect.max.x - 6.0, card_rect.min.y + 15.0),
+                );
+                painter.rect_filled(hdr, 2.5, soft_accent);
+
+                if slot_num == 1 {
+                    // Front ID: Photo on left, detail bars on right
+                    let photo = egui::Rect::from_min_size(
+                        card_rect.min + egui::vec2(8.0, 21.0),
+                        egui::vec2(24.0, 30.0),
+                    );
+                    painter.rect_filled(photo, 3.0, soft_accent);
+                    painter.circle_filled(
+                        photo.center() - egui::vec2(0.0, 4.0),
+                        5.0,
+                        accent.gamma_multiply(0.55),
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(
+                            photo.center() + egui::vec2(0.0, 8.0),
+                            egui::vec2(14.0, 7.0),
+                        ),
+                        3.0,
+                        accent.gamma_multiply(0.55),
+                    );
+                    for (i, w_frac) in [0.95_f32, 0.72, 0.84, 0.58].iter().enumerate() {
+                        let y = card_rect.min.y + 23.0 + i as f32 * 8.0;
+                        let x0 = card_rect.min.x + 38.0;
+                        let max_w = card_rect.max.x - 8.0 - x0;
+                        painter.line_segment(
+                            [egui::pos2(x0, y), egui::pos2(x0 + max_w * *w_frac, y)],
+                            egui::Stroke::new(3.0_f32, muted_bar),
+                        );
+                    }
+                } else {
+                    // Back ID: Address lines on left, QR code box on right
+                    for (i, w_frac) in [0.92_f32, 0.80, 0.88, 0.60].iter().enumerate() {
+                        let y = card_rect.min.y + 23.0 + i as f32 * 8.0;
+                        let x0 = card_rect.min.x + 8.0;
+                        let max_w = 50.0;
+                        painter.line_segment(
+                            [egui::pos2(x0, y), egui::pos2(x0 + max_w * *w_frac, y)],
+                            egui::Stroke::new(3.0_f32, muted_bar),
+                        );
+                    }
+                    let qr = egui::Rect::from_min_size(
+                        egui::pos2(card_rect.max.x - 34.0, card_rect.min.y + 21.0),
+                        egui::vec2(26.0, 26.0),
+                    );
+                    painter.rect_filled(qr, 2.5, soft_accent);
+                    painter.rect_stroke(
+                        qr.shrink(4.0),
+                        1.0,
+                        egui::Stroke::new(1.5_f32, accent.gamma_multiply(0.6)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            PresetKind::BigAadhaarColumns => {
+                // Tall strip: header + photo/QR + vertical column lines
+                let hdr = egui::Rect::from_min_max(
+                    card_rect.min + egui::vec2(5.0, 5.0),
+                    egui::pos2(card_rect.max.x - 5.0, card_rect.min.y + 12.0),
+                );
+                painter.rect_filled(hdr, 2.0, soft_accent);
+                let box_top = egui::Rect::from_min_size(
+                    card_rect.min + egui::vec2(7.0, 17.0),
+                    egui::vec2(
+                        card_rect.width() - 14.0,
+                        if slot_num == 1 { 24.0 } else { 28.0 },
+                    ),
+                );
+                painter.rect_filled(box_top, 3.0, soft_accent);
+                for i in 0..3 {
+                    let y = box_top.max.y + 7.0 + i as f32 * 6.5;
+                    painter.line_segment(
+                        [
+                            egui::pos2(card_rect.min.x + 7.0, y),
+                            egui::pos2(card_rect.max.x - 7.0, y),
+                        ],
+                        egui::Stroke::new(2.5_f32, muted_bar),
+                    );
+                }
+            }
+        }
+    }
+
     fn draw_presets_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -4197,7 +4343,7 @@ impl AnyPrintApp {
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
         let is_busy = self.is_hardware_busy();
         let can_scan = !is_busy && self.selected_scanner.is_some();
@@ -4208,241 +4354,237 @@ impl AnyPrintApp {
         let mut do_compose = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let max_w = 840.0_f32.min(ui.available_width());
-            ui.set_max_width(max_w);
+            let total_w = ui.available_width().max(640.0);
+            let show_side_preview = total_w >= 860.0;
+            let left_w = if show_side_preview {
+                (total_w * 0.68).clamp(560.0, 740.0)
+            } else {
+                total_w
+            };
+            let right_w = if show_side_preview {
+                (total_w - left_w - 14.0).max(220.0)
+            } else {
+                0.0
+            };
 
-            // Step 1: Preset selector cards
-            let half_w = (max_w - 12.0) * 0.5;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+            ui.horizontal_top(|ui| {
+                // LEFT MAIN WORKFLOW COLUMN
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
 
-                for (kind, title, desc, is_cols) in [
-                    (
-                        PresetKind::IdCardTwoSide,
-                        "ID Card — PAN / Voter / DL",
-                        "Auto-crops Front & Back and places them Top & Middle on one A4 page.",
-                        false,
-                    ),
-                    (
-                        PresetKind::BigAadhaarColumns,
-                        "Big Aadhaar — Column-Wise",
-                        "Auto-crops both sides and arranges them side-by-side in 2 neat columns.",
-                        true,
-                    ),
-                ] {
-                    let active = self.preset_kind == kind;
-                    let frame = egui::Frame::new()
-                        .fill(if active { ACCENT_BLUE_TINT } else { BG_CARD })
-                        .stroke(egui::Stroke::new(
-                            if active { 1.6_f32 } else { 1.0_f32 },
-                            if active { ACCENT_BLUE } else { BORDER_SUBTLE },
-                        ))
-                        .corner_radius(14.0)
-                        .inner_margin(12.0);
+                    // Step 1: Equal 2-column Preset Selector Cards
+                    ui.columns(2, |cols| {
+                        let cards = [
+                            (
+                                PresetKind::IdCardTwoSide,
+                                "ID Card — PAN / Voter / DL",
+                                "Auto-crops Front & Back and places them Top & Middle on one A4 page.",
+                                false,
+                            ),
+                            (
+                                PresetKind::BigAadhaarColumns,
+                                "Big Aadhaar — Column-Wise",
+                                "Auto-crops both sides and arranges them side-by-side in 2 columns.",
+                                true,
+                            ),
+                        ];
 
-                    let resp = frame.show(ui, |ui| {
-                        ui.style_mut().interaction.selectable_labels = false;
-                        ui.set_width(half_w - 26.0);
-                        ui.horizontal(|ui| {
-                            // Mini A4 layout schematic
-                            let (diag_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(38.0, 50.0), egui::Sense::hover());
-                            ui.painter().rect_filled(diag_rect, 4.0, BG_CARD);
-                            ui.painter().rect_stroke(
-                                diag_rect,
-                                4.0,
-                                egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
-                                egui::StrokeKind::Inside,
-                            );
-                            let box_fill = if active {
-                                ACCENT_BLUE
-                            } else {
-                                egui::Color32::from_rgb(148, 163, 184)
-                            };
-                            if is_cols {
-                                let cw = 12.0;
-                                let ch = 36.0;
-                                let r1 = egui::Rect::from_min_size(
-                                    diag_rect.min + egui::vec2(5.0, 7.0),
-                                    egui::vec2(cw, ch),
-                                );
-                                let r2 = egui::Rect::from_min_size(
-                                    diag_rect.min + egui::vec2(21.0, 7.0),
-                                    egui::vec2(cw, ch),
-                                );
-                                ui.painter().rect_filled(r1, 2.0, box_fill);
-                                ui.painter().rect_filled(r2, 2.0, box_fill);
-                            } else {
-                                let cw = 24.0;
-                                let ch = 13.0;
-                                let r1 = egui::Rect::from_min_size(
-                                    diag_rect.min + egui::vec2(7.0, 7.0),
-                                    egui::vec2(cw, ch),
-                                );
-                                let r2 = egui::Rect::from_min_size(
-                                    diag_rect.min + egui::vec2(7.0, 24.0),
-                                    egui::vec2(cw, ch),
-                                );
-                                ui.painter().rect_filled(r1, 2.0, box_fill);
-                                ui.painter().rect_filled(r2, 2.0, box_fill);
-                            }
+                        for (col_idx, (kind, title, desc, is_cols)) in cards.into_iter().enumerate()
+                        {
+                            let ui = &mut cols[col_idx];
+                            let active = self.preset_kind == kind;
+                            let frame = egui::Frame::new()
+                                .fill(if active { ACCENT_BLUE_TINT } else { BG_CARD })
+                                .stroke(egui::Stroke::new(
+                                    if active { 1.6_f32 } else { 1.0_f32 },
+                                    if active { ACCENT_BLUE } else { BORDER_SUBTLE },
+                                ))
+                                .corner_radius(14.0)
+                                .inner_margin(12.0);
 
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
+                            let resp = frame.show(ui, |ui| {
+                                ui.style_mut().interaction.selectable_labels = false;
+                                ui.set_min_height(66.0);
                                 ui.horizontal(|ui| {
+                                    let (diag_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(38.0, 52.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(diag_rect, 4.0, BG_CARD);
+                                    ui.painter().rect_stroke(
+                                        diag_rect,
+                                        4.0,
+                                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let box_fill = if active {
+                                        ACCENT_BLUE
+                                    } else {
+                                        egui::Color32::from_rgb(148, 163, 184)
+                                    };
+                                    if is_cols {
+                                        let r1 = egui::Rect::from_min_size(
+                                            diag_rect.min + egui::vec2(5.0, 7.0),
+                                            egui::vec2(12.0, 38.0),
+                                        );
+                                        let r2 = egui::Rect::from_min_size(
+                                            diag_rect.min + egui::vec2(21.0, 7.0),
+                                            egui::vec2(12.0, 38.0),
+                                        );
+                                        ui.painter().rect_filled(r1, 2.0, box_fill);
+                                        ui.painter().rect_filled(r2, 2.0, box_fill);
+                                    } else {
+                                        let r1 = egui::Rect::from_min_size(
+                                            diag_rect.min + egui::vec2(7.0, 7.0),
+                                            egui::vec2(24.0, 14.0),
+                                        );
+                                        let r2 = egui::Rect::from_min_size(
+                                            diag_rect.min + egui::vec2(7.0, 25.0),
+                                            egui::vec2(24.0, 14.0),
+                                        );
+                                        ui.painter().rect_filled(r1, 2.0, box_fill);
+                                        ui.painter().rect_filled(r2, 2.0, box_fill);
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(title)
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(if active {
+                                                        ACCENT_BLUE
+                                                    } else {
+                                                        TEXT_DARK
+                                                    }),
+                                            );
+                                            if active {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.colored_label(
+                                                            ACCENT_BLUE,
+                                                            egui::RichText::new("Selected")
+                                                                .size(11.0)
+                                                                .strong(),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(desc).size(11.5).color(TEXT_MUTED),
+                                        );
+                                    });
+                                });
+                            });
+
+                            if resp
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.preset_kind = kind;
+                            }
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Step 2: Equal 2-column Side 1 & Side 2 Cards
+                    ui.columns(2, |cols| {
+                        for slot_num in [1u8, 2u8] {
+                            let ui = &mut cols[(slot_num - 1) as usize];
+                            let (title, hint, target) = match (self.preset_kind, slot_num) {
+                                (PresetKind::IdCardTwoSide, 1) => (
+                                    "Side 1 — Front (Top)",
+                                    "Place ID card Front side on glass",
+                                    ScanTarget::PresetSlot1,
+                                ),
+                                (PresetKind::IdCardTwoSide, _) => (
+                                    "Side 2 — Back (Middle)",
+                                    "Flip card & place Back side on glass",
+                                    ScanTarget::PresetSlot2,
+                                ),
+                                (PresetKind::BigAadhaarColumns, 1) => (
+                                    "Side 1 — Left Column",
+                                    "Place Aadhaar Left / Front strip on glass",
+                                    ScanTarget::PresetSlot1,
+                                ),
+                                (PresetKind::BigAadhaarColumns, _) => (
+                                    "Side 2 — Right Column",
+                                    "Place Aadhaar Right / Back strip on glass",
+                                    ScanTarget::PresetSlot2,
+                                ),
+                            };
+
+                            Self::card_frame().show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.label(
                                         egui::RichText::new(title)
                                             .strong()
-                                            .size(14.0)
-                                            .color(if active { ACCENT_BLUE } else { TEXT_DARK }),
+                                            .size(14.5)
+                                            .color(TEXT_DARK),
                                     );
-                                    if active {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.colored_label(
-                                                    ACCENT_BLUE,
-                                                    egui::RichText::new("Selected")
-                                                        .size(11.0)
-                                                        .strong(),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
-                                ui.add_space(2.0);
-                                ui.label(egui::RichText::new(desc).size(12.0).color(TEXT_MUTED));
-                            });
-                        });
-                    });
+                                    ui.add_space(8.0);
 
-                    if resp
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.preset_kind = kind;
-                    }
-                }
-            });
+                                    let slot_ref = if slot_num == 1 {
+                                        self.preset_side1.as_ref()
+                                    } else {
+                                        self.preset_side2.as_ref()
+                                    };
 
-            ui.add_space(12.0);
-
-            // Step 2: Side 1 & Side 2 cards
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-
-                for slot_num in [1u8, 2u8] {
-                    let (title, target) = match (self.preset_kind, slot_num) {
-                        (PresetKind::IdCardTwoSide, 1) => {
-                            ("Side 1 — Front (Top)", ScanTarget::PresetSlot1)
-                        }
-                        (PresetKind::IdCardTwoSide, _) => {
-                            ("Side 2 — Back (Middle)", ScanTarget::PresetSlot2)
-                        }
-                        (PresetKind::BigAadhaarColumns, 1) => {
-                            ("Side 1 — Left Column", ScanTarget::PresetSlot1)
-                        }
-                        (PresetKind::BigAadhaarColumns, _) => {
-                            ("Side 2 — Right Column", ScanTarget::PresetSlot2)
-                        }
-                    };
-
-                    Self::card_frame().show(ui, |ui| {
-                        ui.set_width(half_w - 26.0);
-                        ui.label(
-                            egui::RichText::new(title)
-                                .strong()
-                                .size(14.5)
-                                .color(TEXT_DARK),
-                        );
-                        ui.add_space(6.0);
-
-                        let slot_ref = if slot_num == 1 {
-                            self.preset_side1.as_ref()
-                        } else {
-                            self.preset_side2.as_ref()
-                        };
-
-                        if let Some(slot) = slot_ref {
-                            ui.vertical_centered(|ui| {
-                                if let Some(tex) = &slot.thumbnail {
-                                    let ts = tex.size_vec2();
-                                    let s =
-                                        (180.0 / ts.x.max(1.0)).min(130.0 / ts.y.max(1.0)).min(1.0);
-                                    ui.image((tex.id(), ts * s));
-                                }
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(&slot.source_label)
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(!is_busy, egui::Button::new("Rotate 90"))
-                                    .clicked()
-                                {
-                                    rotate_slot = Some(slot_num);
-                                }
-                                if ui
-                                    .add_enabled(can_scan, egui::Button::new("Rescan"))
-                                    .clicked()
-                                {
-                                    scan_slot = Some(target);
-                                }
-                                if ui
-                                    .add_enabled(!is_busy, egui::Button::new("Open File..."))
-                                    .clicked()
-                                {
-                                    open_slot = Some(target);
-                                }
-                                if ui
-                                    .add_enabled(!is_busy, egui::Button::new("Clear"))
-                                    .clicked()
-                                {
-                                    clear_slot = Some(slot_num);
-                                }
-                            });
-                        } else {
-                            egui::Frame::new()
-                                .fill(BG_CANVAS)
-                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(10.0)
-                                .inner_margin(14.0)
-                                .show(ui, |ui| {
-                                    ui.set_min_height(110.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Place Side {slot_num} on scanner glass"
-                                            ))
-                                            .size(12.5)
-                                            .color(TEXT_MUTED),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(
-                                                ((ui.available_width() - 210.0) * 0.5).max(0.0),
-                                            );
+                                    if let Some(slot) = slot_ref {
+                                        egui::Frame::new()
+                                            .fill(BG_CANVAS)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(10.0)
+                                            .inner_margin(10.0)
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.set_min_height(152.0);
+                                                ui.vertical_centered(|ui| {
+                                                    let active_thumb = if self.preset_auto_crop {
+                                                        slot.cropped_thumbnail
+                                                            .as_ref()
+                                                            .or(slot.thumbnail.as_ref())
+                                                    } else {
+                                                        slot.thumbnail.as_ref()
+                                                    };
+                                                    if let Some(tex) = active_thumb {
+                                                        let ts = tex.size_vec2();
+                                                        let s = (210.0 / ts.x.max(1.0))
+                                                            .min(126.0 / ts.y.max(1.0))
+                                                            .min(1.0);
+                                                        ui.image((tex.id(), ts * s));
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(&slot.source_label)
+                                                            .size(11.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
                                             if ui
                                                 .add_enabled(
-                                                    can_scan,
-                                                    egui::Button::new(
-                                                        egui::RichText::new(format!(
-                                                            "Scan Side {slot_num}"
-                                                        ))
-                                                        .color(egui::Color32::WHITE)
-                                                        .strong(),
-                                                    )
-                                                    .fill(ACCENT_BLUE)
-                                                    .corner_radius(14.0)
-                                                    .min_size(egui::vec2(105.0, 30.0)),
+                                                    !is_busy,
+                                                    egui::Button::new("Rotate 90"),
                                                 )
+                                                .clicked()
+                                            {
+                                                rotate_slot = Some(slot_num);
+                                            }
+                                            if ui
+                                                .add_enabled(can_scan, egui::Button::new("Rescan"))
                                                 .clicked()
                                             {
                                                 scan_slot = Some(target);
@@ -4450,130 +4592,410 @@ impl AnyPrintApp {
                                             if ui
                                                 .add_enabled(
                                                     !is_busy,
-                                                    egui::Button::new("Open File...")
-                                                        .corner_radius(14.0)
-                                                        .min_size(egui::vec2(95.0, 30.0)),
+                                                    egui::Button::new("Open File..."),
                                                 )
                                                 .clicked()
                                             {
                                                 open_slot = Some(target);
                                             }
+                                            if ui
+                                                .add_enabled(!is_busy, egui::Button::new("Clear"))
+                                                .clicked()
+                                            {
+                                                clear_slot = Some(slot_num);
+                                            }
                                         });
-                                    });
+                                    } else {
+                                        egui::Frame::new()
+                                            .fill(BG_CANVAS)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(10.0)
+                                            .inner_margin(12.0)
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.set_min_height(152.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(4.0);
+                                                    let (illus_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(140.0, 82.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    Self::paint_preset_side_illustration(
+                                                        ui.painter(),
+                                                        illus_rect,
+                                                        self.preset_kind,
+                                                        slot_num,
+                                                        ACCENT_BLUE,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        egui::RichText::new(hint)
+                                                            .size(12.0)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal(|ui| {
+                                                        let row_w = 212.0;
+                                                        ui.add_space(
+                                                            ((ui.available_width() - row_w) * 0.5)
+                                                                .max(0.0),
+                                                        );
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_scan,
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(format!(
+                                                                        "Scan Side {slot_num}"
+                                                                    ))
+                                                                    .color(egui::Color32::WHITE)
+                                                                    .strong(),
+                                                                )
+                                                                .fill(ACCENT_BLUE)
+                                                                .corner_radius(14.0)
+                                                                .min_size(egui::vec2(106.0, 30.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            scan_slot = Some(target);
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_busy,
+                                                                egui::Button::new("Open File...")
+                                                                    .corner_radius(14.0)
+                                                                    .min_size(egui::vec2(
+                                                                        98.0, 30.0,
+                                                                    )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_slot = Some(target);
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                    }
                                 });
+                            });
                         }
                     });
-                }
-            });
 
-            ui.add_space(12.0);
+                    ui.add_space(12.0);
 
-            // Step 3: Options & Combine Action
-            Self::card_frame().show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Layout & Crop Options")
-                        .strong()
-                        .size(14.5)
-                        .color(TEXT_DARK),
-                );
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(
-                        &mut self.preset_auto_crop,
-                        "Auto-crop empty glass around each side",
-                    );
-                    ui.add_space(14.0);
-                    ui.checkbox(
-                        &mut self.preset_enhance,
-                        "Enhance text & colours (sharp photocopy)",
-                    );
-                });
-
-                ui.add_space(8.0);
-                match self.preset_kind {
-                    PresetKind::IdCardTwoSide => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Card Size:").color(TEXT_MUTED));
-                            if Self::pill_toggle(
-                                ui,
-                                self.preset_id_size == IdCardSize::Standard,
-                                "Standard (Top & Middle)",
-                                158.0,
-                            ) {
-                                self.preset_id_size = IdCardSize::Standard;
-                            }
-                            if Self::pill_toggle(
-                                ui,
-                                self.preset_id_size == IdCardSize::Large,
-                                "Large (Extra Clear)",
-                                142.0,
-                            ) {
-                                self.preset_id_size = IdCardSize::Large;
-                            }
-                            ui.add_space(10.0);
-                            ui.checkbox(
-                                &mut self.preset_auto_landscape,
-                                "Auto-rotate vertical cards horizontally",
+                    // Step 3: Full-width Layout & Crop Options Card
+                    Self::card_frame().show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Layout & Crop Options")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(TEXT_DARK),
                             );
-                        });
-                    }
-                    PresetKind::BigAadhaarColumns => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Column Page:").color(TEXT_MUTED));
-                            for (orient, label) in [
-                                (AadhaarOrientation::Auto, "Auto"),
-                                (AadhaarOrientation::Portrait, "Portrait Columns"),
-                                (AadhaarOrientation::Landscape, "Landscape Columns"),
-                            ] {
-                                if Self::pill_toggle(
-                                    ui,
-                                    self.preset_aadhaar_orient == orient,
-                                    label,
-                                    138.0,
-                                ) {
-                                    self.preset_aadhaar_orient = orient;
+                            ui.add_space(8.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut self.preset_auto_crop,
+                                    "Auto-crop empty glass around each side",
+                                );
+                                ui.add_space(14.0);
+                                ui.checkbox(
+                                    &mut self.preset_enhance,
+                                    "Enhance text & colours (sharp photocopy)",
+                                );
+                            });
+
+                            ui.add_space(8.0);
+                            match self.preset_kind {
+                                PresetKind::IdCardTwoSide => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Card Size:").color(TEXT_MUTED),
+                                        );
+                                        if Self::pill_toggle(
+                                            ui,
+                                            self.preset_id_size == IdCardSize::Standard,
+                                            "Standard (Top & Middle)",
+                                            158.0,
+                                        ) {
+                                            self.preset_id_size = IdCardSize::Standard;
+                                        }
+                                        if Self::pill_toggle(
+                                            ui,
+                                            self.preset_id_size == IdCardSize::Large,
+                                            "Large (Extra Clear)",
+                                            142.0,
+                                        ) {
+                                            self.preset_id_size = IdCardSize::Large;
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.checkbox(
+                                            &mut self.preset_auto_landscape,
+                                            "Auto-rotate vertical cards horizontally",
+                                        );
+                                    });
+                                }
+                                PresetKind::BigAadhaarColumns => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Column Page:").color(TEXT_MUTED),
+                                        );
+                                        for (orient, label) in [
+                                            (AadhaarOrientation::Auto, "Auto"),
+                                            (AadhaarOrientation::Portrait, "Portrait Columns"),
+                                            (AadhaarOrientation::Landscape, "Landscape Columns"),
+                                        ] {
+                                            if Self::pill_toggle(
+                                                ui,
+                                                self.preset_aadhaar_orient == orient,
+                                                label,
+                                                138.0,
+                                            ) {
+                                                self.preset_aadhaar_orient = orient;
+                                            }
+                                        }
+                                    });
                                 }
                             }
+
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let can_compose = self.preset_side1.is_some() && !is_busy;
+                                let btn_label = if self.composing_preset {
+                                    "Creating Combined Page..."
+                                } else if self.preset_side2.is_some() {
+                                    "Create Combined A4 Page (2 Sides)"
+                                } else {
+                                    "Place Side 1 on A4 Page"
+                                };
+                                let compose_btn = egui::Button::new(
+                                    egui::RichText::new(btn_label)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(ACCENT_GREEN)
+                                .corner_radius(18.0)
+                                .min_size(egui::vec2(260.0, 38.0));
+
+                                if self.composing_preset {
+                                    ui.spinner();
+                                }
+                                if ui.add_enabled(can_compose, compose_btn).clicked() {
+                                    do_compose = true;
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Opens in Workspace ready to review, Print, or Save as PDF.",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
                         });
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let can_compose = self.preset_side1.is_some() && !is_busy;
-                    let btn_label = if self.composing_preset {
-                        "Creating Combined Page..."
-                    } else if self.preset_side2.is_some() {
-                        "Create Combined A4 Page (2 Sides)"
-                    } else {
-                        "Place Side 1 on A4 Page"
-                    };
-                    let compose_btn = egui::Button::new(
-                        egui::RichText::new(btn_label)
-                            .size(14.5)
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                    )
-                    .fill(ACCENT_GREEN)
-                    .corner_radius(18.0)
-                    .min_size(egui::vec2(260.0, 38.0));
-
-                    if self.composing_preset {
-                        ui.spinner();
-                    }
-                    if ui.add_enabled(can_compose, compose_btn).clicked() {
-                        do_compose = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Opens in Workspace ready to review, Print, or Save as PDF.",
-                        )
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                    );
+                    });
                 });
+
+                // RIGHT COLUMN: Live Visual A4 Page Layout Diagram
+                if show_side_preview {
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("A4 Page Output Preview")
+                                        .strong()
+                                        .size(14.5)
+                                        .color(TEXT_DARK),
+                                );
+                                ui.label(
+                                    egui::RichText::new(match self.preset_kind {
+                                        PresetKind::IdCardTwoSide => {
+                                            "Front placed at Top, Back in Middle"
+                                        }
+                                        PresetKind::BigAadhaarColumns => {
+                                            "Both Aadhaar sides placed side-by-side"
+                                        }
+                                    })
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(12.0);
+
+                                let is_landscape = self.preset_kind
+                                    == PresetKind::BigAadhaarColumns
+                                    && self.preset_aadhaar_orient == AadhaarOrientation::Landscape;
+
+                                let (sheet_w, sheet_h) = if is_landscape {
+                                    let w = (right_w - 36.0).min(260.0);
+                                    (w, w / 1.414)
+                                } else {
+                                    let w = (right_w - 56.0).min(218.0);
+                                    (w, w * 1.414)
+                                };
+
+                                ui.vertical_centered(|ui| {
+                                    let (page_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(sheet_w, sheet_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        page_rect.expand(3.0).translate(egui::vec2(0.0, 3.0)),
+                                        5.0,
+                                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+                                    );
+                                    ui.painter().rect_filled(page_rect, 4.0, BG_CARD);
+                                    ui.painter().rect_stroke(
+                                        page_rect,
+                                        4.0,
+                                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    let draw_slot_preview =
+                                        |slot: Option<&PresetSlot>,
+                                         r: egui::Rect,
+                                         tag: &str,
+                                         slot_num: u8| {
+                                            if let Some(s) = slot {
+                                                let active_tex = if self.preset_auto_crop {
+                                                    s.cropped_thumbnail
+                                                        .as_ref()
+                                                        .or(s.thumbnail.as_ref())
+                                                } else {
+                                                    s.thumbnail.as_ref()
+                                                };
+                                                if let Some(tex) = active_tex {
+                                                    let ts = tex.size_vec2();
+                                                    let sc = (r.width() / ts.x.max(1.0))
+                                                        .min(r.height() / ts.y.max(1.0));
+                                                    let img_r = egui::Rect::from_center_size(
+                                                        r.center(),
+                                                        ts * sc,
+                                                    );
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        img_r,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        img_r,
+                                                        2.0,
+                                                        egui::Stroke::new(1.0_f32, ACCENT_BLUE),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                            ui.painter().rect_filled(r, 5.0, ACCENT_BLUE_TINT);
+                                            ui.painter().rect_stroke(
+                                                r,
+                                                5.0,
+                                                egui::Stroke::new(
+                                                    1.0_f32,
+                                                    ACCENT_BLUE.gamma_multiply(0.55),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            Self::paint_preset_side_illustration(
+                                                ui.painter(),
+                                                r.shrink(6.0),
+                                                self.preset_kind,
+                                                slot_num,
+                                                ACCENT_BLUE,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(r.center().x, r.bottom() - 8.0),
+                                                egui::Align2::CENTER_BOTTOM,
+                                                tag,
+                                                egui::FontId::proportional(9.5),
+                                                ACCENT_BLUE,
+                                            );
+                                        };
+
+                                    match self.preset_kind {
+                                        PresetKind::IdCardTwoSide => {
+                                            let w_frac = match self.preset_id_size {
+                                                IdCardSize::Standard => 0.56_f32,
+                                                IdCardSize::Large => 0.72_f32,
+                                            };
+                                            let cw = page_rect.width() * w_frac;
+                                            let ch = cw * 0.63;
+                                            let top_r = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    page_rect.center().x - cw * 0.5,
+                                                    page_rect.top() + page_rect.height() * 0.07,
+                                                ),
+                                                egui::vec2(cw, ch),
+                                            );
+                                            let mid_r = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    page_rect.center().x - cw * 0.5,
+                                                    top_r.bottom() + page_rect.height() * 0.06,
+                                                ),
+                                                egui::vec2(cw, ch),
+                                            );
+                                            draw_slot_preview(
+                                                self.preset_side1.as_ref(),
+                                                top_r,
+                                                "SIDE 1 (TOP)",
+                                                1,
+                                            );
+                                            draw_slot_preview(
+                                                self.preset_side2.as_ref(),
+                                                mid_r,
+                                                "SIDE 2 (MIDDLE)",
+                                                2,
+                                            );
+                                        }
+                                        PresetKind::BigAadhaarColumns => {
+                                            let mx = page_rect.width() * 0.06;
+                                            let my = page_rect.height() * 0.06;
+                                            let gap = page_rect.width() * 0.05;
+                                            let cw = (page_rect.width() - 2.0 * mx - gap) * 0.5;
+                                            let ch = page_rect.height() - 2.0 * my;
+                                            let r1 = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    page_rect.left() + mx,
+                                                    page_rect.top() + my,
+                                                ),
+                                                egui::vec2(cw, ch),
+                                            );
+                                            let r2 = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    page_rect.left() + mx + cw + gap,
+                                                    page_rect.top() + my,
+                                                ),
+                                                egui::vec2(cw, ch),
+                                            );
+                                            draw_slot_preview(
+                                                self.preset_side1.as_ref(),
+                                                r1,
+                                                "COLUMN 1",
+                                                1,
+                                            );
+                                            draw_slot_preview(
+                                                self.preset_side2.as_ref(),
+                                                r2,
+                                                "COLUMN 2",
+                                                2,
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            });
+                        });
+                    });
+                }
             });
         });
 
