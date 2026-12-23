@@ -156,7 +156,8 @@ pub fn make_preview_proxy(original: &DynamicImage, max_edge: u32) -> DynamicImag
     }
 }
 
-/// Automatically detects the document bounds on the scanner glass, ignoring outer scanner-lid edges.
+/// Automatically detects the document bounds on the scanner glass, ignoring outer scanner-lid
+/// edge shadows and isolated dust specks while preserving full document margins.
 pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect {
     let rotated = match rotation_steps % 4 {
         1 => source.rotate90(),
@@ -165,78 +166,201 @@ pub fn auto_crop_document(source: &DynamicImage, rotation_steps: u8) -> CropRect
         _ => source.clone(),
     };
 
-    let small = make_preview_proxy(&rotated, 256).to_luma8();
+    let small = make_preview_proxy(&rotated, 360).to_rgb8();
     let (w, h) = small.dimensions();
-    if w < 24 || h < 24 {
+    if w < 32 || h < 32 {
         return CropRect::default();
     }
 
-    // Ignore outer 3% where flatbed lid shadows often appear.
-    let margin_x = ((w as f32 * 0.03).round() as u32).max(2);
-    let margin_y = ((h as f32 * 0.03).round() as u32).max(2);
+    // Ignore outermost 2.5% where flatbed bezel shadows appear.
+    let margin_x = ((w as f32 * 0.025).round() as u32).max(2);
+    let margin_y = ((h as f32 * 0.025).round() as u32).max(2);
     let x0 = margin_x;
     let y0 = margin_y;
     let x1 = w.saturating_sub(margin_x);
     let y1 = h.saturating_sub(margin_y);
-    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
         return CropRect::default();
     }
 
-    // Estimate scanner glass background luminance from the inner border ring.
-    let mut ring_vals = Vec::new();
-    for x in x0..x1 {
-        ring_vals.push(small.get_pixel(x, y0).0[0]);
-        ring_vals.push(small.get_pixel(x, y1 - 1).0[0]);
+    // Light 3x3 box blur on luma to suppress single-pixel scanner grain/dust.
+    let mut luma = vec![0i16; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = small.get_pixel(x, y).0;
+            let l = (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
+                .round() as i16;
+            luma[(y * w + x) as usize] = l;
+        }
     }
-    for y in y0..y1 {
-        ring_vals.push(small.get_pixel(x0, y).0[0]);
-        ring_vals.push(small.get_pixel(x1 - 1, y).0[0]);
+    let mut smooth_luma = luma.clone();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let mut sum = 0i32;
+            for dy in -1..=1_i32 {
+                for dx in -1..=1_i32 {
+                    let ny = (y as i32 + dy) as u32;
+                    let nx = (x as i32 + dx) as u32;
+                    sum += i32::from(luma[(ny * w + nx) as usize]);
+                }
+            }
+            smooth_luma[(y * w + x) as usize] = (sum / 9) as i16;
+        }
     }
-    ring_vals.sort_unstable();
-    let bg_luma = ring_vals.get(ring_vals.len() / 2).copied().unwrap_or(245) as i16;
 
-    // A pixel belongs to document content if it differs from glass background or has local edge contrast.
+    // Sample the 4 inner corner patches to estimate scanner-lid RGB background.
+    // Taking the 80th percentile brightest corner handles documents pressed against 1-2 glass edges.
+    let patch = ((w.min(h) as f32) * 0.05).round().max(4.0) as u32;
+    let corner_starts = [
+        (x0, y0),
+        (x1.saturating_sub(patch), y0),
+        (x0, y1.saturating_sub(patch)),
+        (x1.saturating_sub(patch), y1.saturating_sub(patch)),
+    ];
+    let mut corner_samples: Vec<(i16, i16, i16, i16)> = Vec::new();
+    for (cx, cy) in corner_starts {
+        let mut rs = Vec::new();
+        let mut gs = Vec::new();
+        let mut bs = Vec::new();
+        for y in cy..(cy + patch).min(y1) {
+            for x in cx..(cx + patch).min(x1) {
+                let p = small.get_pixel(x, y).0;
+                rs.push(i16::from(p[0]));
+                gs.push(i16::from(p[1]));
+                bs.push(i16::from(p[2]));
+            }
+        }
+        if !rs.is_empty() {
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let mid = rs.len() / 2;
+            let lum = (rs[mid] + gs[mid] + bs[mid]) / 3;
+            corner_samples.push((lum, rs[mid], gs[mid], bs[mid]));
+        }
+    }
+    corner_samples.sort_by_key(|c| c.0);
+    let (_, bg_r, bg_g, bg_b) = corner_samples
+        .get((corner_samples.len() * 3) / 4)
+        .copied()
+        .unwrap_or((248, 248, 248, 248));
+
     let mut row_hits = vec![0u32; h as usize];
     let mut col_hits = vec![0u32; w as usize];
 
     for y in (y0 + 1)..(y1 - 1) {
         for x in (x0 + 1)..(x1 - 1) {
-            let p = small.get_pixel(x, y).0[0] as i16;
-            let px = small.get_pixel(x + 1, y).0[0] as i16;
-            let py = small.get_pixel(x, y + 1).0[0] as i16;
-            let grad = (p - px).abs() + (p - py).abs();
-            let diff_from_bg = (p - bg_luma).abs();
-            if diff_from_bg > 12 || grad > 16 {
+            let p = small.get_pixel(x, y).0;
+            let color_dist = (i16::from(p[0]) - bg_r).abs()
+                + (i16::from(p[1]) - bg_g).abs()
+                + (i16::from(p[2]) - bg_b).abs();
+
+            let idx = (y * w + x) as usize;
+            let gx = (smooth_luma[idx + 1] - smooth_luma[idx - 1]).abs();
+            let gy = (smooth_luma[idx + w as usize] - smooth_luma[idx - w as usize]).abs();
+            let edge = gx + gy;
+
+            if color_dist > 24 || edge > 18 {
                 row_hits[y as usize] += 1;
                 col_hits[x as usize] += 1;
             }
         }
     }
 
-    let min_row_hits = ((x1 - x0) as f32 * 0.012).max(2.0) as u32;
-    let min_col_hits = ((y1 - y0) as f32 * 0.012).max(2.0) as u32;
+    let inner_w = (x1 - x0) as f32;
+    let inner_h = (y1 - y0) as f32;
+    let min_row_hits = (inner_w * 0.025).max(4.0) as u32;
+    let min_col_hits = (inner_h * 0.025).max(4.0) as u32;
 
-    let top = (y0..y1).find(|&y| row_hits[y as usize] >= min_row_hits);
-    let bottom = (y0..y1).rfind(|&y| row_hits[y as usize] >= min_row_hits);
-    let left = (x0..x1).find(|&x| col_hits[x as usize] >= min_col_hits);
-    let right = (x0..x1).rfind(|&x| col_hits[x as usize] >= min_col_hits);
-
-    let (Some(t), Some(b), Some(l), Some(r)) = (top, bottom, left, right) else {
+    let Some((t, b)) = find_main_span(&row_hits, y0 as usize, y1 as usize, min_row_hits) else {
+        return CropRect::default();
+    };
+    let Some((l, r)) = find_main_span(&col_hits, x0 as usize, x1 as usize, min_col_hits) else {
         return CropRect::default();
     };
 
-    if r <= l + 10 || b <= t + 10 {
+    if r <= l + 14 || b <= t + 14 {
         return CropRect::default();
     }
 
-    let pad = 0.025_f32;
-    CropRect {
+    // Add 2.0% safety padding so outer borders and slight page skew are preserved.
+    let pad = 0.020_f32;
+    let crop = CropRect {
         left: (l as f32 / w as f32) - pad,
         top: (t as f32 / h as f32) - pad,
         right: ((r + 1) as f32 / w as f32) + pad,
         bottom: ((b + 1) as f32 / h as f32) + pad,
     }
-    .sanitized()
+    .sanitized();
+
+    // If the document already fills >= 93% of both axes, keep full frame cleanly.
+    if (crop.right - crop.left) >= 0.93 && (crop.bottom - crop.top) >= 0.93 {
+        return CropRect::default();
+    }
+
+    crop
+}
+
+/// Finds the primary contiguous document span along an axis, skipping thin isolated
+/// scanner-lid shadow streaks near the edges separated by a clean gap.
+fn find_main_span(
+    hits: &[u32],
+    start: usize,
+    end: usize,
+    threshold: u32,
+) -> Option<(usize, usize)> {
+    let len = end.saturating_sub(start);
+    if len < 10 {
+        return None;
+    }
+
+    // Allow small internal blank-line gaps (up to 4% of axis length) inside a document.
+    let max_gap = (len as f32 * 0.04).round().max(4.0) as usize;
+    let mut spans: Vec<(usize, usize, u32)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut last_active = 0usize;
+    let mut total_hits = 0u32;
+
+    for (i, &h) in hits.iter().enumerate().take(end).skip(start) {
+        if h >= threshold {
+            if cur_start.is_none() {
+                cur_start = Some(i);
+                total_hits = 0;
+            }
+            last_active = i;
+            total_hits = total_hits.saturating_add(h);
+        } else if let Some(s) = cur_start {
+            if i - last_active > max_gap {
+                spans.push((s, last_active, total_hits));
+                cur_start = None;
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        spans.push((s, last_active, total_hits));
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+
+    // Keep spans that are substantial parts of the document (>= 6% thick and >= 20% of main body mass)
+    // so thin scanner-lid shadow streaks separated by white glass are discarded.
+    let max_mass = spans.iter().map(|s| s.2).max().unwrap_or(0);
+    let min_span_thickness = (len as f32 * 0.06).max(6.0) as usize;
+
+    let significant: Vec<(usize, usize)> = spans
+        .into_iter()
+        .filter(|&(s, e, mass)| {
+            let thick = e.saturating_sub(s) + 1;
+            thick >= min_span_thickness && mass.saturating_mul(5) >= max_mass
+        })
+        .map(|(s, e, _)| (s, e))
+        .collect();
+
+    let first = significant.first()?.0;
+    let last = significant.last()?.1;
+    Some((first, last))
 }
 
 /// Applies geometry (rotation + crop) only, keeping tonal values untouched.
@@ -672,19 +796,70 @@ mod tests {
 
     #[test]
     fn auto_crop_detects_centered_document_on_white_glass() {
-        let mut img = RgbImage::from_pixel(100, 100, Rgb([250, 250, 250]));
-        for y in 20..80 {
-            for x in 25..75 {
+        let mut img = RgbImage::from_pixel(120, 120, Rgb([250, 250, 250]));
+        for y in 24..96 {
+            for x in 30..90 {
                 img.put_pixel(x, y, Rgb([180, 180, 180]));
             }
         }
         let orig = DynamicImage::ImageRgb8(img);
         let crop = auto_crop_document(&orig, 0);
 
-        assert!(crop.left > 0.15 && crop.left < 0.30);
-        assert!(crop.right > 0.70 && crop.right < 0.85);
-        assert!(crop.top > 0.10 && crop.top < 0.25);
-        assert!(crop.bottom > 0.75 && crop.bottom < 0.90);
+        assert!(crop.left > 0.18 && crop.left < 0.28);
+        assert!(crop.right > 0.72 && crop.right < 0.82);
+        assert!(crop.top > 0.12 && crop.top < 0.24);
+        assert!(crop.bottom > 0.76 && crop.bottom < 0.88);
+    }
+
+    #[test]
+    fn auto_crop_ignores_scanner_lid_shadow_streak_near_edge() {
+        let mut img = RgbImage::from_pixel(200, 200, Rgb([248, 248, 248]));
+        // Thin dark scanner-lid edge bar at x = 8..10 separated by white glass gap
+        for y in 10..190 {
+            for x in 8..10 {
+                img.put_pixel(x, y, Rgb([90, 90, 90]));
+            }
+        }
+        // Actual passbook occupying [50..160, 40..170]
+        for y in 40..170 {
+            for x in 50..160 {
+                img.put_pixel(x, y, Rgb([225, 220, 212]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let crop = auto_crop_document(&orig, 0);
+
+        assert!(
+            crop.left > 0.18,
+            "expected left crop near 0.23 (ignoring lid bar), got {}",
+            crop.left
+        );
+        assert!(crop.right < 0.86);
+    }
+
+    #[test]
+    fn auto_crop_handles_document_aligned_to_corner() {
+        let mut img = RgbImage::from_pixel(200, 200, Rgb([248, 248, 248]));
+        // Document pressed into top-left corner [0..120, 0..110]
+        for y in 0..110 {
+            for x in 0..120 {
+                img.put_pixel(x, y, Rgb([215, 210, 205]));
+            }
+        }
+        let orig = DynamicImage::ImageRgb8(img);
+        let crop = auto_crop_document(&orig, 0);
+
+        assert!(crop.left < 0.05);
+        assert!(crop.top < 0.05);
+        assert!(crop.right > 0.56 && crop.right < 0.68);
+        assert!(crop.bottom > 0.50 && crop.bottom < 0.62);
+    }
+
+    #[test]
+    fn auto_crop_keeps_full_page_when_document_fills_glass() {
+        let orig = DynamicImage::ImageRgb8(RgbImage::from_pixel(160, 200, Rgb([230, 230, 230])));
+        let crop = auto_crop_document(&orig, 0);
+        assert!(crop.is_full());
     }
 
     #[test]
