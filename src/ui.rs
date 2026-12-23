@@ -3222,6 +3222,7 @@ impl AnyPrintApp {
                         }
                     }
                 } else {
+                    let is_busy = self.is_hardware_busy();
                     let empty_resp = ui
                         .interact(
                             canvas_rect,
@@ -3229,14 +3230,12 @@ impl AnyPrintApp {
                             egui::Sense::click(),
                         )
                         .on_hover_text("Double-click to open a PDF or image file");
-                    if empty_resp.double_clicked() {
-                        self.open_file_dialog(ctx.clone());
-                    }
+                    let mut open_clicked = false;
 
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(canvas_rect.height() * 0.30);
+                                ui.add_space(canvas_rect.height() * 0.28);
                                 ui.heading("Place a document on the scanner glass");
                                 ui.add_space(6.0);
                                 ui.label(
@@ -3247,10 +3246,24 @@ impl AnyPrintApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.label("Click \"Scan Page\" on the right to preview it here.");
-                                ui.add_space(4.0);
+                                ui.add_space(12.0);
+                                let open_btn = egui::Button::new(
+                                    egui::RichText::new("Open PDF / Image...")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(ACCENT_BLUE),
+                                )
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.2_f32, ACCENT_BLUE))
+                                .corner_radius(18.0)
+                                .min_size(egui::vec2(200.0, 36.0));
+                                if ui.add_enabled(!is_busy, open_btn).clicked() {
+                                    open_clicked = true;
+                                }
+                                ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Or drag & drop, or double-click here to open a PDF or image file.",
+                                        "Or drag & drop, or double-click here to open an existing file.",
                                     )
                                     .size(12.0)
                                     .color(TEXT_MUTED),
@@ -3258,6 +3271,10 @@ impl AnyPrintApp {
                             });
                         });
                     });
+
+                    if open_clicked || empty_resp.double_clicked() {
+                        self.open_file_dialog(ctx.clone());
+                    }
                 }
 
                 // Bottom floating multi-page navigation + metadata pill
