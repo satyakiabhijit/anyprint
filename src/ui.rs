@@ -4330,6 +4330,7 @@ impl AnyPrintApp {
                     .color(TEXT_MUTED),
                 );
             });
+            let has_any_side = self.preset_side1.is_some() || self.preset_side2.is_some();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
@@ -4340,18 +4341,42 @@ impl AnyPrintApp {
                         )
                         .fill(ACCENT_BLUE)
                         .corner_radius(16.0)
-                        .min_size(egui::vec2(140.0, 32.0)),
+                        .min_size(egui::vec2(142.0, 32.0)),
                     )
                     .clicked()
                 {
                     self.active_view = RailView::Workspace;
                 }
+                if ui
+                    .add_enabled(
+                        has_any_side && !self.is_hardware_busy(),
+                        egui::Button::new(
+                            egui::RichText::new("Clear All")
+                                .color(egui::Color32::from_rgb(185, 45, 45))
+                                .strong(),
+                        )
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(220, 170, 170),
+                        ))
+                        .corner_radius(16.0)
+                        .min_size(egui::vec2(96.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.preset_side1 = None;
+                    self.preset_side2 = None;
+                    self.status_message = "Cleared all preset sides.".to_owned();
+                }
                 if !self.pages.is_empty()
                     && ui
                         .add(
                             egui::Button::new("Use Workspace Pages")
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                                 .corner_radius(16.0)
-                                .min_size(egui::vec2(145.0, 32.0)),
+                                .min_size(egui::vec2(148.0, 32.0)),
                         )
                         .clicked()
                 {
@@ -4590,35 +4615,62 @@ impl AnyPrintApp {
                                                 });
                                             });
                                         ui.add_space(8.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !is_busy,
-                                                    egui::Button::new("Rotate 90"),
-                                                )
-                                                .clicked()
-                                            {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let btn_w =
+                                                ((ui.available_width() - 18.0) / 4.0).max(58.0);
+                                            let rot_btn = egui::Button::new(
+                                                egui::RichText::new("Rotate 90").size(12.0),
+                                            )
+                                            .fill(BG_CARD)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(14.0)
+                                            .min_size(egui::vec2(btn_w, 28.0));
+                                            if ui.add_enabled(!is_busy, rot_btn).clicked() {
                                                 rotate_slot = Some(slot_num);
                                             }
-                                            if ui
-                                                .add_enabled(can_scan, egui::Button::new("Rescan"))
-                                                .clicked()
-                                            {
+
+                                            let rescan_btn = egui::Button::new(
+                                                egui::RichText::new("Rescan")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(ACCENT_BLUE),
+                                            )
+                                            .fill(ACCENT_BLUE_TINT)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                ACCENT_BLUE.gamma_multiply(0.35),
+                                            ))
+                                            .corner_radius(14.0)
+                                            .min_size(egui::vec2(btn_w, 28.0));
+                                            if ui.add_enabled(can_scan, rescan_btn).clicked() {
                                                 scan_slot = Some(target);
                                             }
-                                            if ui
-                                                .add_enabled(
-                                                    !is_busy,
-                                                    egui::Button::new("Open File..."),
-                                                )
-                                                .clicked()
-                                            {
+
+                                            let open_btn = egui::Button::new(
+                                                egui::RichText::new("Open File").size(12.0),
+                                            )
+                                            .fill(BG_CARD)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(14.0)
+                                            .min_size(egui::vec2(btn_w, 28.0));
+                                            if ui.add_enabled(!is_busy, open_btn).clicked() {
                                                 open_slot = Some(target);
                                             }
-                                            if ui
-                                                .add_enabled(!is_busy, egui::Button::new("Clear"))
-                                                .clicked()
-                                            {
+
+                                            let clear_btn = egui::Button::new(
+                                                egui::RichText::new("Clear")
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(185, 45, 45)),
+                                            )
+                                            .fill(BG_CARD)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                egui::Color32::from_rgb(225, 185, 185),
+                                            ))
+                                            .corner_radius(14.0)
+                                            .min_size(egui::vec2(btn_w, 28.0));
+                                            if ui.add_enabled(!is_busy, clear_btn).clicked() {
                                                 clear_slot = Some(slot_num);
                                             }
                                         });
